@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"unicode"
 	"unicode/utf8"
 )
@@ -13,8 +14,9 @@ const (
 )
 
 type transcriptRow struct {
-	id   uint32
-	text string
+	id     uint32
+	text   string
+	marker bool
 }
 type transcript struct {
 	ring        [maxRows]transcriptRow
@@ -31,7 +33,12 @@ func (b *transcript) finish() {
 	if b.used == 0 {
 		return
 	}
-	r := transcriptRow{b.currentID(), string(b.line[:b.used])}
+	b.push(string(b.line[:b.used]), false)
+	b.used = 0
+}
+
+func (b *transcript) push(text string, marker bool) {
+	r := transcriptRow{b.currentID(), text, marker}
 	b.ring[(b.start+b.size)%maxRows] = r
 	if b.size == maxRows {
 		b.start = (b.start + 1) % maxRows
@@ -39,7 +46,24 @@ func (b *transcript) finish() {
 		b.size++
 	}
 	b.serial++
-	b.used = 0
+}
+
+func (b *transcript) markCommand(command string) {
+	// A send does not share a row with an unfinished server prompt.
+	// Let any partial UTF-8 rune finish with the next wire text, not the marker.
+	b.finish()
+	var label strings.Builder
+	label.WriteString("Sent: ")
+	for _, r := range command {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			r = ' '
+		}
+		if label.Len()+utf8.RuneLen(r) > maxRowBytes {
+			break
+		}
+		label.WriteRune(r)
+	}
+	b.push(label.String(), true)
 }
 func (b *transcript) appendRune(r rune) {
 	if r == '\n' {
@@ -79,7 +103,7 @@ func (b *transcript) rows() []transcriptRow {
 		rows = append(rows, b.ring[(b.start+i)%maxRows])
 	}
 	if b.used > 0 {
-		rows = append(rows, transcriptRow{b.currentID(), string(b.line[:b.used])})
+		rows = append(rows, transcriptRow{id: b.currentID(), text: string(b.line[:b.used])})
 	}
 	return rows
 }

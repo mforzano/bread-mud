@@ -270,6 +270,8 @@ func (a *application) onWire(e wireEvent) {
 		// A successful socket write is not a connection transition.
 		if a.pending && !a.pendingSecret {
 			a.history.remember(a.sentCommand, false)
+			a.transcript.markCommand(a.sentCommand)
+			a.dirty = true
 			if a.clearPending {
 				a.cmd("clear %d %s", game, hx(a.sentCommand))
 			}
@@ -302,22 +304,47 @@ func (a *application) recall(text string) {
 	a.clearPending = false
 	a.cmd("recall %d %s", game, hx(text))
 }
-func (a *application) snapshot(jump bool) {
+
+// The native bridge applies the rows and an optional focus target together:
+// 0 preserves focus, 1 means latest, otherwise target is a stable row ID.
+func (a *application) snapshot(target uint32, rows []transcriptRow) {
 	var b strings.Builder
-	if jump {
-		b.WriteString("snapshot 1")
-	} else {
-		b.WriteString("snapshot 0")
-	}
-	for _, r := range a.transcript.rows() {
+	fmt.Fprintf(&b, "snapshot %d", target)
+	for _, r := range rows {
 		appendRow(&b, int(r.id), r.text)
 	}
 	a.cmd("%s", b.String())
 	a.dirty = false
 }
+
+func (a *application) navigateBlock(previous bool, origin int) {
+	if origin < 0 || uint64(origin) > uint64(^uint32(0)) {
+		return
+	}
+	rows := a.transcript.rows()
+	var target uint32
+	for _, r := range rows {
+		if !r.marker {
+			continue
+		}
+		// Controls lie outside transcript order; for Previous they are at the tail.
+		if previous && (origin < firstTranscriptID || r.id < uint32(origin)) {
+			target = r.id
+		} else if !previous && origin != commandRow && r.id > uint32(origin) {
+			target = r.id
+			break
+		}
+	}
+	if target == 0 && !previous && origin >= firstTranscriptID {
+		target = commandRow
+	}
+	if target != 0 {
+		a.snapshot(target, rows)
+	}
+}
 func (a *application) paint() {
 	if a.screen == game && a.dirty {
-		a.snapshot(false)
+		a.snapshot(0, a.transcript.rows())
 	}
 }
 func (a *application) back() {
@@ -399,6 +426,10 @@ func (a *application) event(e uiEvent) {
 		a.submit(e.text, false)
 		return
 	}
+	if a.screen == game && (e.kind == "previous-block" || e.kind == "next-block") {
+		a.navigateBlock(e.kind == "previous-block", e.row)
+		return
+	}
 	if e.kind != "row" {
 		return
 	}
@@ -435,7 +466,7 @@ func (a *application) event(e uiEvent) {
 	case game:
 		switch e.row {
 		case jumpRow:
-			a.snapshot(true)
+			a.snapshot(1, a.transcript.rows())
 		case disconnectRow:
 			pending := a.pending
 			a.detach()

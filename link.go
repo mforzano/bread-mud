@@ -130,8 +130,6 @@ func (s *link) run(ctx context.Context, w world, roots *x509.CertPool) {
 	ioCtx, stopIO := context.WithCancel(ctx)
 	var writes sync.Mutex
 	write := func(b []byte) error {
-		writes.Lock()
-		defer writes.Unlock()
 		if err := c.SetWriteDeadline(time.Now().Add(4 * time.Second)); err != nil {
 			return err
 		}
@@ -153,14 +151,19 @@ func (s *link) run(ctx context.Context, w world, roots *x509.CertPool) {
 					clear(frame)
 					return
 				}
+				// Serialize the successful local socket write and its event with
+				// text publication. An immediate reply must not overtake "sent".
+				writes.Lock()
 				err := write(frame)
 				clear(frame)
+				accepted := err == nil && publish("sent", "")
+				writes.Unlock()
 				if err != nil {
 					publish("send-failed", "")
 					raw.Close()
 					return
 				}
-				if !publish("sent", "") {
+				if !accepted {
 					return
 				}
 			}
@@ -173,12 +176,22 @@ func (s *link) run(ctx context.Context, w world, roots *x509.CertPool) {
 		n, e := c.Read(buf[:])
 		if n > 0 {
 			text, reply := p.feed(buf[:n])
-			if len(text) > 0 && !publish("text", string(text)) {
-				break
+			if len(text) > 0 {
+				writes.Lock()
+				ok := publish("text", string(text))
+				writes.Unlock()
+				if !ok {
+					break
+				}
 			}
-			if len(reply) > 0 && write(reply) != nil {
-				terminal = "read-failed"
-				break
+			if len(reply) > 0 {
+				writes.Lock()
+				err := write(reply)
+				writes.Unlock()
+				if err != nil {
+					terminal = "read-failed"
+					break
+				}
 			}
 		}
 		if e != nil {

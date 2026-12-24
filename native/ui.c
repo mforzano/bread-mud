@@ -15,14 +15,17 @@
 #define ROW_BYTES 480
 #define INPUT_BYTES 4096
 
-enum {ROOT=0, DETAILS=1, GAME=2, NAME=10, HOST=11, PORT=12, TLS=13, REMOVE=14, CREDENTIAL=15, NOTICE=16};
+enum {ROOT=0, DETAILS=1, GAME=2, NAME=10, HOST=11, PORT=12, TLS=13, REMOVE=14, CREDENTIAL=15, NOTICE=16, NAV_MENU=17};
 enum {STATUS=1,JUMP=2,FIELD=9,BASE=8,FIRST_LINE=1000};
+enum {NAV_PREVIOUS=10,NAV_NEXT=11,FOCUS_LATEST=1};
+/* Bread SDK native_runtime.h: Space chord = 0xF800 | dots (dot n is bit n-1). */
+enum {KEY_PREVIOUS_BLOCK=0xF806,KEY_NEXT_BLOCK=0xF830};
 struct line {uint32_t id;char text[ROW_BYTES+1];};
 static BreadApp *app;
 static struct line shown[ROW_LIMIT],wanted[ROW_LIMIT];
 static size_t shown_n,wanted_n;
-static uint32_t anchor;
-static int game_open,waiting,held,jump_requested;
+static uint32_t anchor,focus_requested,menu_origin;
+static int game_open,waiting,held;
 static char status[384];
 
 static void wipe(char *p,size_t n){volatile char *q=p;while(n--)*q++=0;}
@@ -66,25 +69,37 @@ static int show_status(void){
     snprintf(text,sizeof text,"%s%s",status,held?". Jump to latest for newer text.":"");
     return bread_app_set_status(app,GAME,STATUS,text,0);
 }
-static int paint(int jump){
-    if(!game_open||(!waiting&&!jump))return 0;
+static int paint(void){
+    if(!game_open||!waiting)return 0;
     BrtState state;
     if(bread_app_state(app,&state)<0)return -1;
-    if(!state.focused||state.current!=GAME||state.focus_transition||state.native_depth||bread_app_top(app)!=GAME){
-        if(jump)jump_requested=1;
-        return 0;
+    if(!state.focused||state.current!=GAME||state.focus_transition||state.native_depth||bread_app_top(app)!=GAME)return 0;
+    uint32_t target=focus_requested;
+    size_t target_index=0;
+    if(target==FOCUS_LATEST){
+        target=wanted_n?wanted[wanted_n-1].id:STATUS;
+        target_index=wanted_n?BASE+wanted_n-1:0;
+    }else if(target==FIELD){
+        target_index=BASE+wanted_n;
+    }else if(target>=FIRST_LINE){
+        size_t k=0;while(k<wanted_n&&wanted[k].id!=target)k++;
+        /* A passive snapshot can evict the destination while a dialog closes. */
+        if(k==wanted_n)target=0;
+        else target_index=BASE+k;
     }
-    if(!jump&&anchor>=FIRST_LINE){
+    if(anchor>=FIRST_LINE){
         const char *before=NULL,*after=NULL;
         for(size_t i=0;i<shown_n;i++)if(shown[i].id==anchor)before=shown[i].text;
         for(size_t i=0;i<wanted_n;i++)if(wanted[i].id==anchor)after=wanted[i].text;
         if(before&&(!after||strcmp(before,after))){
-            /* Do not delete/relabel a row currently being read or panned. */
-            if(!held){held=1;return show_status();}
-            return 0;
+            if(!target){
+                /* Do not delete/relabel a row currently being read or panned. */
+                if(!held){held=1;return show_status();}
+                return 0;
+            }
+            if(bread_app_cursor(app,GAME,JUMP-1)<0)return -1;
         }
     }
-    if(jump&&bread_app_cursor(app,GAME,JUMP-1)<0)return -1;
     size_t i=0,j=0,index=BASE;
     while(i<shown_n||j<wanted_n){
         if(i<shown_n&&(j==wanted_n||shown[i].id<wanted[j].id)){
@@ -98,16 +113,16 @@ static int paint(int jump){
             index++;i++;j++;
         }
     }
-    memcpy(shown,wanted,wanted_n*sizeof(*wanted));shown_n=wanted_n;waiting=0;jump_requested=0;
+    memcpy(shown,wanted,wanted_n*sizeof(*wanted));shown_n=wanted_n;waiting=0;focus_requested=0;
     if(held){held=0;if(show_status()<0)return -1;}
-    if(jump){
-        anchor=shown_n?shown[shown_n-1].id:STATUS;
-        return bread_app_cursor(app,GAME,shown_n?BASE+shown_n-1:0);
+    if(target){
+        anchor=target;
+        return bread_app_cursor(app,GAME,target_index);
     }
     return 0;
 }
-static int snapshot(char *p,int jump){
-    if(!game_open)return -1;
+static int snapshot(char *p,uint32_t target){
+    if(!game_open||(target>FOCUS_LATEST&&target!=FIELD&&target<FIRST_LINE))return -1;
     size_t n=0;uint32_t id=0,last=FIRST_LINE-1;
     while(*p){
         char *t;
@@ -115,16 +130,31 @@ static int snapshot(char *p,int jump){
         wanted[n].id=id;memcpy(wanted[n].text,t,strlen(t)+1);n++;last=id;
     }
     wanted_n=n;waiting=1;
-    if(jump)jump_requested=1;
-    return 0;
+    if(target)focus_requested=target;
+    /* Apply a user-requested jump before a later frame can supersede it. */
+    return target?paint():0;
+}
+static void bind_block_keys(void){
+    static const uint32_t candidates[]={KEY_PREVIOUS_BLOCK,KEY_NEXT_BLOCK};
+    static const char *const contexts[]={"PlatformBaseApp","BaseApp","baker","Container","Prompt","BasicAction","BaseBookshelf"};
+    uint32_t keys[2];size_t n=0;
+    for(size_t i=0;i<sizeof candidates/sizeof *candidates;i++){
+        size_t j=0;char binding[96];
+        while(j<sizeof contexts/sizeof *contexts&&bread_app_key_command(app,candidates[i],contexts[j],binding,sizeof binding)==0)j++;
+        /* Never take an existing native binding or one we cannot verify. */
+        if(j==sizeof contexts/sizeof *contexts)keys[n++]=candidates[i];
+    }
+    /* The context menu stays available if the runtime refuses the keys. */
+    (void)bread_app_keys(app,GAME,keys,n,0);
 }
 static int start_game(void){
     static const char *const labels[]={"Jump to latest","Disconnect","Reconnect","Send credential (not saved)","Previous command","Next command","Back to world"};
-    shown_n=wanted_n=0;anchor=STATUS;waiting=held=jump_requested=0;status[0]=0;
+    shown_n=wanted_n=0;anchor=STATUS;focus_requested=menu_origin=0;waiting=held=0;status[0]=0;
     if(bread_app_push(app,GAME,BREAD_SCREEN_MANUAL_BACK)<0||bread_app_add_status(app,GAME,STATUS,"Connecting",0)<0)return -1;
     for(size_t i=0;i<sizeof labels/sizeof *labels;i++)if(bread_app_insert_row(app,GAME,i+1,(uint32_t)i+2,labels[i])<0)return -1;
     /* Keep Command last so native validation does not advance to another row. */
     if(bread_app_add_text(app,GAME,FIELD,"Command","",0)<0)return -1;
+    bind_block_keys();
     game_open=1;return 0;
 }
 static int clear_field(const char *sent){
@@ -135,7 +165,7 @@ static int clear_field(const char *sent){
 static int command(char *p){
     char *op=token(&p),*text=NULL,*initial=NULL;uint32_t id,option;
     if(!op||id_token(&p,&id)<0)return -1;
-    if(!strcmp(op,"snapshot"))return id<=1?snapshot(p,(int)id):-1;
+    if(!strcmp(op,"snapshot"))return snapshot(p,id);
     if(!strcmp(op,"home")&&id==ROOT)return bread_app_home(app);
     if(!strcmp(op,"push")&&id==DETAILS)return bread_app_push(app,id,BREAD_SCREEN_MANUAL_BACK);
     if(!strcmp(op,"pop")&&(id==DETAILS||id==GAME)){
@@ -171,6 +201,17 @@ static int command(char *p){
     }
     return -1;
 }
+static void navigation_menu(uint32_t origin){
+    static const BrtRow choices[]={{NAV_PREVIOUS,"Previous command block"},{NAV_NEXT,"Next command block"},{JUMP,"Jump to latest"}};
+    if(bread_app_top(app)!=GAME)return;
+    menu_origin=origin;
+    if(bread_app_ask_choice(app,NAV_MENU,choices,sizeof choices/sizeof *choices,0)<0)menu_origin=0;
+}
+static void navigate(unsigned action,uint32_t origin){
+    if(action==NAV_PREVIOUS)event("previous-block",GAME,origin);
+    else if(action==NAV_NEXT)event("next-block",GAME,origin);
+    else if(action==JUMP)event("row",GAME,JUMP);
+}
 static void deliver(BreadEvent e){
     switch(e.kind){
     case BREAD_EVENT_FOCUSED:if(e.screen==GAME)anchor=e.row;break;
@@ -182,10 +223,17 @@ static void deliver(BreadEvent e){
             wipe(b,sizeof b);
         }else if(e.screen!=GAME||e.row<FIRST_LINE)event("row",e.screen,e.row);
         break;
-    case BREAD_EVENT_MENU:if(e.screen==GAME)event("row",GAME,JUMP);break;
+    case BREAD_EVENT_MENU:if(game_open&&e.screen==GAME)navigation_menu(e.row);break;
+    case BREAD_EVENT_KEY:
+        if(game_open&&e.screen==GAME&&bread_app_top(app)==GAME){
+            if(e.value==KEY_PREVIOUS_BLOCK)navigate(NAV_PREVIOUS,e.row);
+            if(e.value==KEY_NEXT_BLOCK)navigate(NAV_NEXT,e.row);
+        }
+        break;
     case BREAD_EVENT_BACK:event("back",e.screen,0);break;
-    case BREAD_EVENT_CLOSED:event("closed",e.screen,0);break;
+    case BREAD_EVENT_CLOSED:if(e.screen==NAV_MENU)menu_origin=0;else event("closed",e.screen,0);break;
     case BREAD_EVENT_ANSWERED:
+        if(e.screen==NAV_MENU){if(game_open)navigate(e.row,menu_origin);menu_origin=0;break;}
         if(e.screen==TLS&&e.row){event("row",TLS,e.row);break;}
         if(e.screen==REMOVE&&e.value==1){send_value("value",REMOVE,0,"");break;}
         if(e.value==1&&(e.screen==NAME||e.screen==HOST||e.screen==PORT||e.screen==CREDENTIAL)){
@@ -224,7 +272,7 @@ int main(void){
         /* A same-ID retry can already be in stdin, but the SDK keeps the
            answered value container until the next poll. */
         if(wizard_value_answered)continue;
-        if(paint(jump_requested)<0){exit_code=3;break;}
+        if(paint()<0){exit_code=3;break;}
         for(unsigned budget=0;budget<32&&ok;budget++){
             char b[4096];ssize_t got=read(STDIN_FILENO,b,sizeof b);
             if(got<0){if(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR){ok=0;exit_code=3;}break;}

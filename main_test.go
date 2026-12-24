@@ -87,6 +87,10 @@ func TestAppDoesNotReplayAndCredentialPathNeverReachesHistoryOrUI(t *testing.T) 
 	if x, ok := e.(net.Error); !ok || !x.Timeout() {
 		t.Fatalf("expected no replay, got %v", e)
 	}
+	rows := a.transcript.rows()
+	if len(rows) != 2 || !rows[0].marker || rows[0].text != "Sent: look" || rows[1].marker || rows[1].text != "Connection restarted" {
+		t.Fatalf("credential or replay marker leaked after reconnect: %#v", rows)
+	}
 }
 
 func TestOversizedCredentialIsNotSubmittedOrRemembered(t *testing.T) {
