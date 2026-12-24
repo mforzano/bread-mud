@@ -150,12 +150,15 @@ static int command(char *p){
     if(!strcmp(op,"tls")&&id==TLS){
         const BrtRow rows[]={{1,"Plain Telnet (not encrypted)"},{2,"Direct TLS (verify certificate)"}};
         if(id_token(&p,&option)<0||option>1)return -1;
-        return bread_app_ask_choice(app,id,rows,2,option);
+        if(bread_app_ask_choice(app,id,rows,2,option)<0)event("error",id,0);
+        return 0;
     }
     if(text_token(&p,&text)<0)return -1;
     if(!strcmp(op,"value")&&(id==NAME||id==HOST||id==PORT||id==CREDENTIAL)){
         if(text_token(&p,&initial)<0)return -1;
-        return bread_app_value(app,id,text,initial,id==CREDENTIAL?"Send credential":BREAD_TEXT_OK,BREAD_TEXT_CANCEL,id==CREDENTIAL?BRT_TEXT_SILENT:0);
+        int rc=bread_app_value(app,id,text,initial,id==CREDENTIAL?"Send credential":BREAD_TEXT_OK,BREAD_TEXT_CANCEL,id==CREDENTIAL?BRT_TEXT_SILENT:0);
+        if(rc<0&&id!=CREDENTIAL){event("error",id,0);return 0;}
+        return rc;
     }
     if(!strcmp(op,"message")&&id==NOTICE)return bread_app_message(app,id,text,0,0);
     if(!strcmp(op,"ask")&&id==REMOVE)return bread_app_ask(app,id,text,"Remove world",BREAD_TEXT_CANCEL,0);
@@ -213,7 +216,14 @@ int main(void){
     while(ok&&!stopped){
         BrtInput input;
         if(bread_app_poll(app,50,&input)<0){exit_code=3;break;}
-        BreadEvent e;while(bread_app_event(app,&e)==1)deliver(e);
+        BreadEvent e;int wizard_value_answered=0;
+        while(bread_app_event(app,&e)==1){
+            deliver(e);
+            if(e.kind==BREAD_EVENT_ANSWERED&&e.value==1&&e.screen>=NAME&&e.screen<=PORT)wizard_value_answered=1;
+        }
+        /* A same-ID retry can already be in stdin, but the SDK keeps the
+           answered value container until the next poll. */
+        if(wizard_value_answered)continue;
         if(paint(jump_requested)<0){exit_code=3;break;}
         for(unsigned budget=0;budget<32&&ok;budget++){
             char b[4096];ssize_t got=read(STDIN_FILENO,b,sizeof b);

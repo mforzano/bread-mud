@@ -64,6 +64,7 @@ type application struct {
 	active                               world
 	connection, credentialOwner          *link
 	ready, pending, pendingSecret, dirty bool
+	clearPending                         bool
 	sentCommand                          string
 	status                               string
 	transcript                           transcript
@@ -197,6 +198,7 @@ func (a *application) detach() {
 	a.ready = false
 	a.pending = false
 	a.pendingSecret = false
+	a.clearPending = false
 	a.sentCommand = ""
 	a.credentialOwner = nil
 }
@@ -226,6 +228,10 @@ func (a *application) submit(text string, secret bool) {
 		return
 	}
 	if a.pending {
+		if !secret {
+			// A second commit is a newer draft even if its text is identical.
+			a.clearPending = false
+		}
 		a.setStatus("A command is still being sent. New input was not sent.")
 		return
 	}
@@ -241,10 +247,10 @@ func (a *application) submit(text string, secret bool) {
 	}
 	a.pending = true
 	a.pendingSecret = secret
+	a.clearPending = !secret
 	if !secret {
 		a.sentCommand = text
 	}
-	a.setStatus("Sending")
 }
 func (a *application) connectedStatus() string {
 	if a.active.TLS {
@@ -261,14 +267,17 @@ func (a *application) onWire(e wireEvent) {
 		a.ready = true
 		a.setStatus(a.connectedStatus())
 	case "sent":
+		// A successful socket write is not a connection transition.
 		if a.pending && !a.pendingSecret {
 			a.history.remember(a.sentCommand, false)
-			a.cmd("clear %d %s", game, hx(a.sentCommand))
+			if a.clearPending {
+				a.cmd("clear %d %s", game, hx(a.sentCommand))
+			}
 		}
 		a.pending = false
 		a.pendingSecret = false
+		a.clearPending = false
 		a.sentCommand = ""
-		a.setStatus(a.connectedStatus())
 	case "send-failed":
 		a.detach()
 		a.setStatus("Send unconfirmed. Disconnected; reconnect manually.")
@@ -286,6 +295,12 @@ func (a *application) onWire(e wireEvent) {
 		a.detach()
 		a.setStatus("TLS handshake failed. Check the server certificate and TLS port. No plaintext fallback.")
 	}
+}
+func (a *application) recall(text string) {
+	// A deliberate replacement of the composer supersedes any pending clear,
+	// even if the recalled text equals the just-sent command.
+	a.clearPending = false
+	a.cmd("recall %d %s", game, hx(text))
 }
 func (a *application) snapshot(jump bool) {
 	var b strings.Builder
@@ -324,6 +339,13 @@ func (a *application) back() {
 func (a *application) event(e uiEvent) {
 	if a.dialog != 0 {
 		if e.screen != a.dialog {
+			return
+		}
+		if e.kind == "error" && e.screen >= nameDialog && e.screen <= tlsDialog {
+			// Like Bread Hermes, recover from a rejected native form operation
+			// without closing the activity or applying the unsaved draft.
+			a.editIndex, a.editing = -1, world{}
+			a.message("Could not open the world form. Select Add world or Edit world to try again.")
 			return
 		}
 		if e.kind == "closed" {
@@ -440,12 +462,14 @@ func (a *application) event(e uiEvent) {
 			a.credentialOwner = a.connection
 			a.value(credentialDialog, label, "")
 		case previousRow:
-			if len(a.history.commands) > 0 && !a.pending {
-				a.cmd("recall %d %s", game, hx(a.history.previous()))
+			if len(a.history.commands) > 0 {
+				a.recall(a.history.previous())
+			} else if a.pending && !a.pendingSecret {
+				a.setStatus("History is not ready until the current send finishes. Try again.")
 			}
 		case nextRow:
-			if a.history.offset > 0 && !a.pending {
-				a.cmd("recall %d %s", game, hx(a.history.next()))
+			if a.history.offset > 0 {
+				a.recall(a.history.next())
 			}
 		case gameBack:
 			a.back()
@@ -496,13 +520,9 @@ func run(ctx context.Context, input io.Reader, a *application) error {
 				case <-done:
 					return
 				}
-			} else {
-				select {
-				case events <- uiEvent{kind: "fault"}:
-				case <-done:
-				}
-				return
 			}
+			// As in Bread Hermes, an unrecognized line isn't a native fault.
+			// Keep scanning for a valid frame; explicit fault events still stop run.
 			clear(s.Bytes())
 		}
 	}()

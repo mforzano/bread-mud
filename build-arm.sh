@@ -6,7 +6,7 @@ go=${GO:-go}; zig=${ZIG:-zig}; python=${PYTHON:-python3}
 rev=e36973ea30e89bf7620b8ce0aa2cf7b881e1d09e
 [ "$(git -C "$sdk" rev-parse HEAD)" = "$rev" ] || { printf '%s\n' 'Wrong Bread SDK revision' >&2; exit 1; }
 [ -z "$(git -C "$sdk" status --porcelain --untracked-files=no)" ] || { printf '%s\n' 'Bread SDK must be clean' >&2; exit 1; }
-out=dist/v0.1.0
+out=dist/v0.1.1
 cpu=cortex_a5-neon-d32 # NLS ARMv7 lacks NEON and the upper VFP registers
 mkdir -p "$out" build/imports
 "$python" -I tools/sdk.py imports "$sdk" native/ui.c build/imports/bread.S
@@ -19,4 +19,4 @@ mkdir -p "$out" build/imports
 CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 "$go" build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$out"/bread-mud .
 "$go" env GOROOT > build/goroot.txt
 "$python" -I tools/package.py "$out" build/goroot.txt
-"$python" -I tools/verify_ipk.py "$out"/bread-mud_0.1.0-1_armv7-3.2.ipk "$out"
+"$python" -I tools/verify_ipk.py "$out"/bread-mud_0.1.1-1_armv7-3.2.ipk "$out"
