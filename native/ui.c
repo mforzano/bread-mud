@@ -1,0 +1,239 @@
+#define _POSIX_C_SOURCE 200809L
+#include "app.h"
+#ifndef BREAD_UI_FIXTURE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <unistd.h>
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define IPC_LIMIT (80u*1024u)
+#define ROW_LIMIT 64
+#define ROW_BYTES 480
+#define INPUT_BYTES 4096
+
+enum {ROOT=0, DETAILS=1, GAME=2, NAME=10, HOST=11, PORT=12, TLS=13, REMOVE=14, CREDENTIAL=15, NOTICE=16};
+enum {STATUS=1,JUMP=2,FIELD=9,BASE=8,FIRST_LINE=1000};
+struct line {uint32_t id;char text[ROW_BYTES+1];};
+static BreadApp *app;
+static struct line shown[ROW_LIMIT],wanted[ROW_LIMIT];
+static size_t shown_n,wanted_n;
+static uint32_t anchor;
+static int game_open,waiting,held,jump_requested;
+static char status[384];
+
+static void wipe(char *p,size_t n){volatile char *q=p;while(n--)*q++=0;}
+static void event(const char *tag,unsigned screen,unsigned row){printf("%s %u %u\n",tag,screen,row);fflush(stdout);}
+static void send_value(const char *tag,unsigned screen,unsigned row,const char *s){
+    printf("%s %u %u ",tag,screen,row);
+    if(!*s)putchar('-');
+    for(;*s;s++)printf("%02x",(unsigned)(unsigned char)*s);
+    putchar('\n');fflush(stdout);
+}
+static char *token(char **rest){
+    char *s=*rest;
+    while(*s==' ')s++;
+    if(!*s){*rest=s;return NULL;}
+    char *end=s;while(*end&&*end!=' ')end++;
+    if(*end)*end++=0;
+    *rest=end;return s;
+}
+static int digit(char c){return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:-1;}
+static char *unhex(char *s){
+    if(!s)return NULL;
+    if(!strcmp(s,"-")){*s=0;return s;}
+    size_t n=strlen(s);if(n%2)return NULL;
+    for(size_t i=0;i<n;i+=2){int a=digit(s[i]),b=digit(s[i+1]);if(a<0||b<0||(!a&&!b))return NULL;s[i/2]=(char)(a*16+b);}
+    s[n/2]=0;return s;
+}
+static int number(char *s,uint32_t *out){
+    if(!s||!*s)return -1;
+    uint32_t v=0;
+    for(;*s;s++){
+        if(*s<'0'||*s>'9'||v>(UINT32_MAX-(unsigned)(*s-'0'))/10)return -1;
+        v=v*10+(unsigned)(*s-'0');
+    }
+    *out=v;return 0;
+}
+static int text_token(char **p,char **text){*text=unhex(token(p));return *text?0:-1;}
+static int id_token(char **p,uint32_t *id){return number(token(p),id);}
+
+static int show_status(void){
+    char text[448];
+    snprintf(text,sizeof text,"%s%s",status,held?". Jump to latest for newer text.":"");
+    return bread_app_set_status(app,GAME,STATUS,text,0);
+}
+static int paint(int jump){
+    if(!game_open||(!waiting&&!jump))return 0;
+    BrtState state;
+    if(bread_app_state(app,&state)<0)return -1;
+    if(!state.focused||state.current!=GAME||state.focus_transition||state.native_depth||bread_app_top(app)!=GAME){
+        if(jump)jump_requested=1;
+        return 0;
+    }
+    if(!jump&&anchor>=FIRST_LINE){
+        const char *before=NULL,*after=NULL;
+        for(size_t i=0;i<shown_n;i++)if(shown[i].id==anchor)before=shown[i].text;
+        for(size_t i=0;i<wanted_n;i++)if(wanted[i].id==anchor)after=wanted[i].text;
+        if(before&&(!after||strcmp(before,after))){
+            /* Do not delete/relabel a row currently being read or panned. */
+            if(!held){held=1;return show_status();}
+            return 0;
+        }
+    }
+    if(jump&&bread_app_cursor(app,GAME,JUMP-1)<0)return -1;
+    size_t i=0,j=0,index=BASE;
+    while(i<shown_n||j<wanted_n){
+        if(i<shown_n&&(j==wanted_n||shown[i].id<wanted[j].id)){
+            if(bread_app_remove_row(app,GAME,index)<0)return -1;
+            i++;
+        }else if(j<wanted_n&&(i==shown_n||wanted[j].id<shown[i].id)){
+            if(bread_app_insert_row(app,GAME,index,wanted[j].id,wanted[j].text)<0)return -1;
+            index++;j++;
+        }else{
+            if(strcmp(shown[i].text,wanted[j].text)&&bread_app_label(app,GAME,index,wanted[j].text)<0)return -1;
+            index++;i++;j++;
+        }
+    }
+    memcpy(shown,wanted,wanted_n*sizeof(*wanted));shown_n=wanted_n;waiting=0;jump_requested=0;
+    if(held){held=0;if(show_status()<0)return -1;}
+    if(jump){
+        anchor=shown_n?shown[shown_n-1].id:STATUS;
+        return bread_app_cursor(app,GAME,shown_n?BASE+shown_n-1:0);
+    }
+    return 0;
+}
+static int snapshot(char *p,int jump){
+    if(!game_open)return -1;
+    size_t n=0;uint32_t id=0,last=FIRST_LINE-1;
+    while(*p){
+        char *t;
+        if(n==ROW_LIMIT||id_token(&p,&id)<0||id<=last||text_token(&p,&t)<0||strlen(t)>ROW_BYTES)return -1;
+        wanted[n].id=id;memcpy(wanted[n].text,t,strlen(t)+1);n++;last=id;
+    }
+    wanted_n=n;waiting=1;
+    if(jump)jump_requested=1;
+    return 0;
+}
+static int start_game(void){
+    static const char *const labels[]={"Jump to latest","Disconnect","Reconnect","Send credential (not saved)","Previous command","Next command","Back to world"};
+    shown_n=wanted_n=0;anchor=STATUS;waiting=held=jump_requested=0;status[0]=0;
+    if(bread_app_push(app,GAME,BREAD_SCREEN_MANUAL_BACK)<0||bread_app_add_status(app,GAME,STATUS,"Connecting",0)<0)return -1;
+    for(size_t i=0;i<sizeof labels/sizeof *labels;i++)if(bread_app_insert_row(app,GAME,i+1,(uint32_t)i+2,labels[i])<0)return -1;
+    /* Keep Command last so native validation does not advance to another row. */
+    if(bread_app_add_text(app,GAME,FIELD,"Command","",0)<0)return -1;
+    game_open=1;return 0;
+}
+static int clear_field(const char *sent){
+    char b[INPUT_BYTES+1]={0};int n=bread_app_text_value(app,GAME,FIELD,b,sizeof b),r=0;
+    if(n>=0&&(size_t)n<sizeof b&&!strcmp(b,sent))r=bread_app_set_text(app,GAME,FIELD,"");
+    wipe(b,sizeof b);return r;
+}
+static int command(char *p){
+    char *op=token(&p),*text=NULL,*initial=NULL;uint32_t id,option;
+    if(!op||id_token(&p,&id)<0)return -1;
+    if(!strcmp(op,"snapshot"))return id<=1?snapshot(p,(int)id):-1;
+    if(!strcmp(op,"home")&&id==ROOT)return bread_app_home(app);
+    if(!strcmp(op,"push")&&id==DETAILS)return bread_app_push(app,id,BREAD_SCREEN_MANUAL_BACK);
+    if(!strcmp(op,"pop")&&(id==DETAILS||id==GAME)){
+        int r=bread_app_pop(app,id);if(r>=0&&id==GAME)game_open=0;return r;
+    }
+    if(!strcmp(op,"game")&&id==GAME)return start_game();
+    if(!strcmp(op,"rows")&&(id==ROOT||id==DETAILS)){
+        BrtRow rows[34];size_t n=0;
+        while(*p){uint32_t row;if(n==sizeof rows/sizeof *rows||id_token(&p,&row)<0||text_token(&p,&text)<0)return -1;rows[n++]=(BrtRow){row,text};}
+        return bread_app_rows(app,id,rows,n);
+    }
+    if(!strcmp(op,"tls")&&id==TLS){
+        const BrtRow rows[]={{1,"Plain Telnet (not encrypted)"},{2,"Direct TLS (verify certificate)"}};
+        if(id_token(&p,&option)<0||option>1)return -1;
+        return bread_app_ask_choice(app,id,rows,2,option);
+    }
+    if(text_token(&p,&text)<0)return -1;
+    if(!strcmp(op,"value")&&(id==NAME||id==HOST||id==PORT||id==CREDENTIAL)){
+        if(text_token(&p,&initial)<0)return -1;
+        return bread_app_value(app,id,text,initial,id==CREDENTIAL?"Send credential":BREAD_TEXT_OK,BREAD_TEXT_CANCEL,id==CREDENTIAL?BRT_TEXT_SILENT:0);
+    }
+    if(!strcmp(op,"message")&&id==NOTICE)return bread_app_message(app,id,text,0,0);
+    if(!strcmp(op,"ask")&&id==REMOVE)return bread_app_ask(app,id,text,"Remove world",BREAD_TEXT_CANCEL,0);
+    if(id!=GAME||!game_open)return -1;
+    if(!strcmp(op,"status")&&strlen(text)<sizeof status){memcpy(status,text,strlen(text)+1);return show_status();}
+    if(!strcmp(op,"clear"))return clear_field(text);
+    if(!strcmp(op,"recall")){
+        if(bread_app_set_text(app,GAME,FIELD,text)<0)return -1;
+        anchor=FIELD;return bread_app_cursor(app,GAME,BASE+shown_n);
+    }
+    return -1;
+}
+static void deliver(BreadEvent e){
+    switch(e.kind){
+    case BREAD_EVENT_FOCUSED:if(e.screen==GAME)anchor=e.row;break;
+    case BREAD_EVENT_ACTIVATED:
+        if(e.screen==GAME&&e.row==FIELD){
+            char b[INPUT_BYTES+1]={0};int n=bread_app_text_value(app,GAME,FIELD,b,sizeof b);
+            if(n>=0&&(size_t)n<sizeof b)send_value("commit",GAME,FIELD,b);
+            else (void)bread_app_set_status(app,GAME,STATUS,"Command is too long; nothing sent",0);
+            wipe(b,sizeof b);
+        }else if(e.screen!=GAME||e.row<FIRST_LINE)event("row",e.screen,e.row);
+        break;
+    case BREAD_EVENT_MENU:if(e.screen==GAME)event("row",GAME,JUMP);break;
+    case BREAD_EVENT_BACK:event("back",e.screen,0);break;
+    case BREAD_EVENT_CLOSED:event("closed",e.screen,0);break;
+    case BREAD_EVENT_ANSWERED:
+        if(e.screen==TLS&&e.row){event("row",TLS,e.row);break;}
+        if(e.screen==REMOVE&&e.value==1){send_value("value",REMOVE,0,"");break;}
+        if(e.value==1&&(e.screen==NAME||e.screen==HOST||e.screen==PORT||e.screen==CREDENTIAL)){
+            char b[INPUT_BYTES+1]={0};int n=bread_app_value_text(app,e.screen,b,sizeof b);
+            if(n>=0&&(size_t)n<sizeof b)send_value("value",e.screen,0,b);
+            else event("oversize",e.screen,0);
+            wipe(b,sizeof b);
+        }else event("closed",e.screen,0);
+        break;
+    default:break;
+    }
+}
+
+#ifndef BREAD_UI_FIXTURE
+static volatile sig_atomic_t stopped;
+static void stop(int sig){(void)sig;stopped=1;}
+int main(void){
+    if(bread_app_abi_version()!=BREAD_APP_ABI_VERSION)return 2;
+    int cells=bread_app_cells();if(cells<=0||cells>128)return 2;
+    char *line=malloc(IPC_LIMIT+1);if(!line)return 2;
+    int f=fcntl(STDIN_FILENO,F_GETFL);
+    if(f<0||fcntl(STDIN_FILENO,F_SETFL,f|O_NONBLOCK)<0){free(line);return 2;}
+    BreadAppOptions options={.width=(size_t)cells,.flags=BREAD_APP_WIDGETS};app=bread_app_open(&options);
+    if(!app){free(line);return 2;}
+    signal(SIGTERM,stop);signal(SIGINT,stop);signal(SIGPIPE,SIG_IGN);
+    size_t n=0;int ok=1,exit_code=0;
+    if(bread_app_can_back(app,ROOT,1)<0){ok=0;exit_code=3;}
+    while(ok&&!stopped){
+        BrtInput input;
+        if(bread_app_poll(app,50,&input)<0){exit_code=3;break;}
+        BreadEvent e;while(bread_app_event(app,&e)==1)deliver(e);
+        if(paint(jump_requested)<0){exit_code=3;break;}
+        for(unsigned budget=0;budget<32&&ok;budget++){
+            char b[4096];ssize_t got=read(STDIN_FILENO,b,sizeof b);
+            if(got<0){if(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR){ok=0;exit_code=3;}break;}
+            if(!got){ok=0;break;}
+            for(ssize_t i=0;i<got;i++){
+                if(b[i]=='\n'){
+                    line[n]=0;
+                    if(command(line)<0){ok=0;exit_code=3;event("fault",0,0);break;}
+                    wipe(line,n);n=0;
+                }else if(n<IPC_LIMIT)line[n++]=b[i];else{ok=0;exit_code=3;break;}
+            }
+            wipe(b,sizeof b);
+        }
+    }
+    wipe(line,n);free(line);
+    for(unsigned i=0;i<=20;i++){
+        int rc=bread_app_close(app);if(!rc)return exit_code;if(rc<0||i==20)break;
+        BrtInput ignored;bread_app_poll(app,20,&ignored);
+    }
+    return 4;
+}
+#endif

@@ -1,0 +1,35 @@
+# Bread MUD
+
+A braille-native Telnet client for text MUD and MOO worlds on a Leaven-enabled NLS eReader. This is not a ZGP/RS Games GUI client or a shell wrapper.
+
+## On the reader
+
+Open **Online Services → Bread MUD**. Choose **Add world** to enter its name, host (DNS hostname or IP only), and port, then select **Plain Telnet** or **Direct TLS**. Choose a saved world to connect, edit its settings, or remove it. Start a connection with **Connect to [world]**. For a named TLS endpoint, enter the certificate's hostname rather than its IP address. TLS 1.2+ verifies the server certificate and hostname using the reader's system trust (including the Entware CA bundle if installed); it never retries in plaintext. Plain Telnet is unencrypted. The app doesn't install CA certificates or change reader-wide settings.
+
+- **Command** is the last native row. Activate it to edit in your usual braille table, then press Enter to commit and send. Commands are sent as entered, without trimming, splitting on semicolons, or interpreting slash commands. A successful local socket write returns the connection status; it is not proof of server action.
+- **Previous command** and **Next command** replace the Command field with a recent ordinary command for review. They never send it for you. The last 32 ordinary entries are held in memory for the current world screen. **Reconnect** starts a new connection without replaying anything. **Disconnect** and **Back to world** stop the connection. A new world screen starts with empty history and transcript.
+- For passwords, tokens, or a `connect` command containing credentials, use **Send credential (not saved)**, not the ordinary Command field. Enter the whole line the world expects. The native prompt suppresses speech but still shows the input in braille. Nothing entered in this prompt enters command history or gets echoed locally into the transcript; the server may send back what it receives. Prefer TLS for credentials.
+- Read and pan the native transcript rows between **Back to world** and **Command**. New output does not move the cursor into the transcript or overwrite the command. If an update would replace the row you're reading, it waits until you move off that row or choose **Jump to latest**. The game context menu also jumps to the newest text. The transcript holds the latest 64 rows, including unfinished prompts; older text is not archived.
+
+Only world names, endpoints, and TLS choices are stored in `bread-mud/worlds.json` under the app user's config directory. No transcript, credential, command history, login scripts, telemetry, or automatic command replay. The app connects directly to the selected world. V1 handles UTF-8 text, CRLF Telnet line endings, ECHO/SUPPRESS-GO-AHEAD and remote EOR negotiation, and common ANSI terminal formatting. It declines unsupported Telnet options such as MCCP, GMCP, and STARTTLS. It does not emulate a terminal screen.
+
+## Build and verify
+
+The package follows the existing Bread ARMv7/hard-float workflow using Go 1.27.4, Zig 0.15.2, Python 3.14.9, and pinned Bread SDK `e36973ea30e89bf7620b8ce0aa2cf7b881e1d09e`. It needs `bread-app-runtime >= 0.4-5` and `bread-menuext >= 0.4-2` on the reader. `GO`, `ZIG`, and `PYTHON` can be explicit local executable paths. The SDK checkout is read-only during build.
+
+```sh
+sdk=.upstream/sdk
+git clone https://github.com/LibreBraille/bread-sdk "$sdk"
+git -C "$sdk" checkout e36973ea30e89bf7620b8ce0aa2cf7b881e1d09e
+go test -v -count=1 .
+go vet .
+mkdir -p build
+zig cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter \
+  -I"$sdk/runtime/source" native/ui_test.c -o build/ui-test
+./build/ui-test
+sh build-arm.sh "$sdk"
+```
+
+If building the fixture with Zig on Windows, name its output `build/ui-test.exe`. The build validates the ARM ELF and native ABI, then reads back `dist/v0.1.0/bread-mud_0.1.0-1_armv7-3.2.ipk`. The payload contains only two Bread MUD binaries, its own menu registration, and the Go license, with explicit parent directories. It has no maintainer scripts or bundled runtime. No Go module outside the standard library is required.
+
+The host tests use real loopback plain and TLS sockets, including fragmented Telnet, certificate rejection, disconnect, and no command replay on reconnect. The native bridge fixture checks row mutation, focus-sensitive deferral, explicit jump, composer protection, and silent credential flags at the SDK boundary. For device acceptance: after an authorized install, save a harmless test endpoint, receive new text while panning an older row and while editing Command, commit a harmless command, test **Jump to latest**, disconnect/reconnect, then relaunch and confirm the saved world is editable. Host checks do not establish tactile behavior on physical firmware.
