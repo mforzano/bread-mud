@@ -8,13 +8,13 @@ import tarfile
 base, goenv = map(Path, sys.argv[1:])
 goroot = Path(goenv.read_text().strip())
 control = b'''Package: bread-mud
-Version: 0.1.2-1
+Version: 0.1.3-1
 Architecture: armv7-3.2
 Section: net
 Priority: optional
 Maintainer: Bread MUD
 Depends: bread-app-runtime (>= 0.4-5), bread-menuext (>= 0.4-2)
-Description: Braille-native Telnet and TLS client for text MUD and MOO worlds.
+Description: Braille-native Telnet and TLS client for MUD and MOO worlds with session-only command history.
 '''
 registration = b'''app_id=org.breadmud.Reader
 name=Bread MUD
@@ -46,7 +46,7 @@ data += [('opt/etc/bread-menu/apps.d/bread-mud.conf', registration, 0o644),
 # Older opkg needs explicit, directory-first parents even for package-private directories.
 dirs = {str(p) for n, _, _ in data for p in PurePosixPath(n).parents if p != PurePosixPath('.')}
 data = [(n, None, 0o755) for n in sorted(dirs, key=lambda n: (n.count('/'), n))] + data
-(base / 'bread-mud_0.1.2-1_armv7-3.2.ipk').write_bytes(pack([
+(base / 'bread-mud_0.1.3-1_armv7-3.2.ipk').write_bytes(pack([
     ('debian-binary', b'2.0\n', 0o644),
     ('data.tar.gz', pack(data), 0o644),
     ('control.tar.gz', pack([('control', control, 0o644)]), 0o644),

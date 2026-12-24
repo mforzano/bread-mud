@@ -19,34 +19,32 @@ import (
 
 // Screen and action IDs are mirrored in native/ui.c for special widgets.
 const (
-	root             = 0
-	details          = 1
-	game             = 2
-	nameDialog       = 10
-	hostDialog       = 11
-	portDialog       = 12
-	tlsDialog        = 13
-	removeDialog     = 14
-	credentialDialog = 15
-	notice           = 16
-	addWorld         = 1
-	mainMenu         = 2
-	worldStart       = 100
-	connectRow       = 1
-	editWorld        = 2
-	removeWorld      = 3
-	detailsBack      = 4
-	statusRow        = 1
-	jumpRow          = 2
-	disconnectRow    = 3
-	reconnectRow     = 4
-	credentialRow    = 5
-	previousRow      = 6
-	nextRow          = 7
-	gameBack         = 8
-	commandRow       = 9
-	tlsNo            = 1
-	tlsYes           = 2
+	root         = 0
+	details      = 1
+	game         = 2
+	nameDialog   = 10
+	hostDialog   = 11
+	portDialog   = 12
+	tlsDialog    = 13
+	removeDialog = 14
+	notice       = 16
+	addWorld     = 1
+	mainMenu     = 2
+	worldStart   = 100
+	connectRow   = 1
+	editWorld    = 2
+	removeWorld  = 3
+	detailsBack  = 4
+
+	disconnectRow = 3
+	reconnectRow  = 4
+	previousRow   = 6
+	nextRow       = 7
+	gameBack      = 8
+	commandRow    = 9
+	tlsNo         = 1
+	tlsYes        = 2
+	tlsCancel     = 3
 )
 
 type uiEvent struct {
@@ -55,21 +53,21 @@ type uiEvent struct {
 	text        string
 }
 type application struct {
-	out                                  io.Writer
-	path                                 string
-	worlds                               []world
-	selected, screen, dialog             int
-	editing                              world
-	editIndex                            int
-	active                               world
-	connection, credentialOwner          *link
-	ready, pending, pendingSecret, dirty bool
-	clearPending                         bool
-	sentCommand                          string
-	status                               string
-	transcript                           transcript
-	history                              history
-	err                                  error
+	out                      io.Writer
+	path                     string
+	worlds                   []world
+	selected, screen, dialog int
+	editing                  world
+	editIndex                int
+	active                   world
+	connection               *link
+	ready, pending, dirty    bool
+	clearPending             bool
+	sentCommand              string
+	status                   string
+	transcript               transcript
+	history                  history
+	err                      error
 }
 
 func newApp(out io.Writer, path string, worlds []world) *application {
@@ -92,11 +90,11 @@ func (a *application) home() {
 	a.screen = root
 	var b strings.Builder
 	b.WriteString("rows 0")
-	appendRow(&b, addWorld, "Add world")
-	appendRow(&b, mainMenu, "Main menu")
 	for i, w := range a.worlds {
 		appendRow(&b, worldStart+i, w.Name)
 	}
+	appendRow(&b, addWorld, "Add world")
+	appendRow(&b, mainMenu, "Main menu")
 	a.cmd("%s", b.String())
 }
 func (a *application) detailsRows() {
@@ -124,11 +122,18 @@ func (a *application) value(id int, label, initial string) {
 }
 func (a *application) edit(i int) {
 	a.editIndex = i
-	a.editing = world{Port: 23}
+	a.editing = world{}
 	if i >= 0 {
 		a.editing = a.worlds[i]
 	}
 	a.value(nameDialog, "World name", a.editing.Name)
+}
+func (a *application) portPrompt(label string) {
+	initial := ""
+	if a.editing.Port != 0 {
+		initial = strconv.Itoa(a.editing.Port)
+	}
+	a.value(portDialog, label, initial)
 }
 func (a *application) save(ws []world) {
 	if err := saveWorlds(a.path, ws); err != nil {
@@ -157,11 +162,11 @@ func (a *application) acceptValue(e uiEvent) {
 			return
 		}
 		a.editing.Host = e.text
-		a.value(portDialog, "World port", strconv.Itoa(a.editing.Port))
+		a.portPrompt("World port")
 	case portDialog:
 		port, err := strconv.Atoi(strings.TrimSpace(e.text))
 		if err != nil || port < 1 || port > 65535 {
-			a.value(portDialog, "Enter a port from 1 through 65535", strconv.Itoa(a.editing.Port))
+			a.portPrompt("Enter a port from 1 through 65535")
 			return
 		}
 		a.editing.Port = port
@@ -171,14 +176,6 @@ func (a *application) acceptValue(e uiEvent) {
 			initial = 1
 		}
 		a.cmd("tls %d %d", tlsDialog, initial)
-	case credentialDialog:
-		owner := a.credentialOwner
-		a.credentialOwner = nil
-		if owner == nil || owner != a.connection || !a.ready {
-			a.setStatus("Not connected. Credential not sent.")
-			return
-		}
-		a.submit(e.text, true)
 	}
 }
 func (a *application) showGame(w world) {
@@ -197,10 +194,8 @@ func (a *application) detach() {
 	}
 	a.ready = false
 	a.pending = false
-	a.pendingSecret = false
 	a.clearPending = false
 	a.sentCommand = ""
-	a.credentialOwner = nil
 }
 func (a *application) connect(reconnect bool) {
 	wasPending := a.pending
@@ -222,16 +217,14 @@ func (a *application) setStatus(s string) {
 		a.cmd("status %d %s", game, hx(s))
 	}
 }
-func (a *application) submit(text string, secret bool) {
+func (a *application) submit(text string) {
 	if !a.ready || a.connection == nil {
 		a.setStatus("Not connected. Nothing sent.")
 		return
 	}
 	if a.pending {
-		if !secret {
-			// A second commit is a newer draft even if its text is identical.
-			a.clearPending = false
-		}
+		// A second commit is a newer draft even if its text is identical.
+		a.clearPending = false
 		a.setStatus("A command is still being sent. New input was not sent.")
 		return
 	}
@@ -246,11 +239,8 @@ func (a *application) submit(text string, secret bool) {
 		return
 	}
 	a.pending = true
-	a.pendingSecret = secret
-	a.clearPending = !secret
-	if !secret {
-		a.sentCommand = text
-	}
+	a.clearPending = true
+	a.sentCommand = text
 }
 func (a *application) connectedStatus() string {
 	if a.active.TLS {
@@ -268,8 +258,8 @@ func (a *application) onWire(e wireEvent) {
 		a.setStatus(a.connectedStatus())
 	case "sent":
 		// A successful socket write is not a connection transition.
-		if a.pending && !a.pendingSecret {
-			a.history.remember(a.sentCommand, false)
+		if a.pending {
+			a.history.remember(a.sentCommand)
 			a.transcript.markCommand(a.sentCommand)
 			a.dirty = true
 			if a.clearPending {
@@ -277,7 +267,6 @@ func (a *application) onWire(e wireEvent) {
 			}
 		}
 		a.pending = false
-		a.pendingSecret = false
 		a.clearPending = false
 		a.sentCommand = ""
 	case "send-failed":
@@ -306,7 +295,7 @@ func (a *application) recall(text string) {
 }
 
 // The native bridge applies the rows and an optional focus target together:
-// 0 preserves focus, 1 means latest, otherwise target is a stable row ID.
+// 0 preserves focus; otherwise target is a stable row ID.
 func (a *application) snapshot(target uint32, rows []transcriptRow) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "snapshot %d", target)
@@ -375,14 +364,18 @@ func (a *application) event(e uiEvent) {
 			a.message("Could not open the world form. Select Add world or Edit world to try again.")
 			return
 		}
-		if e.kind == "closed" {
+		if e.kind == "closed" || e.screen == tlsDialog && e.kind == "row" && e.row == tlsCancel {
 			a.dialog = 0
-			a.credentialOwner = nil
+			if e.screen >= nameDialog && e.screen <= tlsDialog {
+				a.editIndex, a.editing = -1, world{}
+			}
+			if e.screen == tlsDialog && a.screen == details {
+				a.back() // The SDK already closed the transport sheet; pop its details parent too.
+			}
 			return
 		}
 		if e.kind == "oversize" {
-			a.credentialOwner = nil
-			a.message("Input was too long. Nothing sent or saved.")
+			a.message("Input was too long. Nothing saved.")
 			return
 		}
 		if e.kind == "value" || e.kind == "row" && e.screen == tlsDialog {
@@ -423,7 +416,7 @@ func (a *application) event(e uiEvent) {
 		return
 	}
 	if e.kind == "commit" && a.screen == game && e.row == commandRow {
-		a.submit(e.text, false)
+		a.submit(e.text)
 		return
 	}
 	if a.screen == game && (e.kind == "previous-block" || e.kind == "next-block") {
@@ -465,8 +458,6 @@ func (a *application) event(e uiEvent) {
 		}
 	case game:
 		switch e.row {
-		case jumpRow:
-			a.snapshot(1, a.transcript.rows())
 		case disconnectRow:
 			pending := a.pending
 			a.detach()
@@ -477,25 +468,10 @@ func (a *application) event(e uiEvent) {
 			}
 		case reconnectRow:
 			a.connect(true)
-		case credentialRow:
-			if !a.ready {
-				a.setStatus("Connect before sending a credential.")
-				return
-			}
-			if a.pending {
-				a.setStatus("Wait for the current command to finish sending.")
-				return
-			}
-			label := "Credential command (not saved)"
-			if !a.active.TLS {
-				label = "Credential command (plain Telnet; not encrypted)"
-			}
-			a.credentialOwner = a.connection
-			a.value(credentialDialog, label, "")
 		case previousRow:
 			if len(a.history.commands) > 0 {
 				a.recall(a.history.previous())
-			} else if a.pending && !a.pendingSecret {
+			} else if a.pending {
 				a.setStatus("History is not ready until the current send finishes. Try again.")
 			}
 		case nextRow:
@@ -559,6 +535,7 @@ func run(ctx context.Context, input io.Reader, a *application) error {
 	}()
 	defer a.detach()
 	a.home()
+	a.cmd("cursor %d 0", root)
 	ticker := time.NewTicker(170 * time.Millisecond)
 	defer ticker.Stop()
 	for a.err == nil {

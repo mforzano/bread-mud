@@ -38,7 +38,7 @@ inner = files(blob, {'debian-binary': 0o644, 'data.tar.gz': 0o644, 'control.tar.
 assert inner['debian-binary'] == b'2.0\n'
 controls = files(inner['control.tar.gz'], {'control': 0o644})
 control = dict(line.split(': ', 1) for line in controls['control'].decode().splitlines())
-assert control['Package'] == 'bread-mud' and control['Version'] == '0.1.2-1'
+assert control['Package'] == 'bread-mud' and control['Version'] == '0.1.3-1'
 assert control['Architecture'] == 'armv7-3.2'
 assert control['Depends'] == 'bread-app-runtime (>= 0.4-5), bread-menuext (>= 0.4-2)'
 paths = {'opt/lib/bread-mud/bread-mud': 0o755, 'opt/lib/bread-mud/bread-mud-ui': 0o755,

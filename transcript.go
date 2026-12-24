@@ -113,10 +113,7 @@ type history struct {
 	offset   int
 }
 
-func (h *history) remember(command string, credential bool) {
-	if credential {
-		return
-	}
+func (h *history) remember(command string) {
 	h.offset = 0
 	if command == "" {
 		return

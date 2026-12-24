@@ -42,12 +42,11 @@ func TestTranscriptBoundsLongLinesAndRetainsLatestRows(t *testing.T) {
 		}
 	}
 }
-func TestHistoryOnlyAcceptsManualNonCredentialCommands(t *testing.T) {
+func TestHistoryRecallAndBound(t *testing.T) {
 	var h history
-	h.remember("look", false)
-	h.remember("test-password", true)
-	h.remember("  say hi ", false)
-	h.remember("", false)
+	h.remember("look")
+	h.remember("  say hi ")
+	h.remember("")
 	if got := h.previous(); got != "  say hi " {
 		t.Fatal(got)
 	}
@@ -64,7 +63,7 @@ func TestHistoryOnlyAcceptsManualNonCredentialCommands(t *testing.T) {
 		t.Fatal(got)
 	}
 	for i := 0; i < 100; i++ {
-		h.remember(fmt.Sprint(i), false)
+		h.remember(fmt.Sprint(i))
 	}
 	if len(h.commands) != maxHistory {
 		t.Fatal(len(h.commands))

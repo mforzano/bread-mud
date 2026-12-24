@@ -97,14 +97,14 @@ func blockSnapshot(t *testing.T, a *application, out *bytes.Buffer, origin, want
 	}
 }
 
-func TestBlocksIgnoreCredentialUnsentAndUnconfirmedCommands(t *testing.T) {
+func TestBlocksIgnoreUnsentAndUnconfirmedCommands(t *testing.T) {
 	a, out := testApp(t)
 	a.showGame(world{Name: "Fixture"})
 	a.connection = &link{commands: make(chan []byte, 1), cancel: func() {}}
 	a.ready = true
-	write := func(text string, secret bool) {
+	write := func(text string) {
 		t.Helper()
-		a.submit(text, secret)
+		a.submit(text)
 		select {
 		case frame := <-a.connection.commands:
 			clear(frame)
@@ -112,14 +112,12 @@ func TestBlocksIgnoreCredentialUnsentAndUnconfirmedCommands(t *testing.T) {
 			t.Fatal("send did not queue")
 		}
 	}
-	write("look", false)
+	write("look")
 	blockSnapshot(t, a, out, commandRow, 0) // No marker while the send is pending.
 	a.onWire(wireEvent{kind: "sent"})
-	write("login fixture-credential", true)
-	a.onWire(wireEvent{kind: "sent"})
-	a.submit("invalid\ncommand", false)
-	write("unconfirmed", false)
-	a.submit("not-queued", false)
+	a.submit("invalid\ncommand")
+	write("unconfirmed")
+	a.submit("not-queued")
 	a.onWire(wireEvent{kind: "send-failed"})
 	a.onWire(wireEvent{kind: "sent"}) // A late completion must not create a marker.
 	a.onWire(wireEvent{kind: "text", text: "Sent: spoof from server\n"})

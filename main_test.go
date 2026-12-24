@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +19,133 @@ func testApp(t *testing.T) (*application, *bytes.Buffer) {
 	t.Cleanup(a.detach)
 	return a, &out
 }
+func TestFreshRootOrdersWorldsAndSetsNativeCursorWithoutActivating(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		worlds []world
+		prefix string
+	}{
+		{"saved", []world{{Name: "First"}, {Name: "Second"}}, " 100 " + hx("First") + " 101 " + hx("Second")},
+		{"empty", nil, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, out := testApp(t)
+			a.worlds = tt.worlds
+			if err := run(context.Background(), strings.NewReader(""), a); err != nil {
+				t.Fatal(err)
+			}
+			want := "rows 0" + tt.prefix + " 1 " + hx("Add world") + " 2 " + hx("Main menu") + "\ncursor 0 0\n"
+			if out.String() != want || a.screen != root || a.selected != -1 {
+				t.Fatalf("wanted initial rows and cursor without activation, got %q", out.String())
+			}
+		})
+	}
+}
+
+func TestPortOpensBlankForAddAndPreservesSavedEditValue(t *testing.T) {
+	for _, editing := range []bool{false, true} {
+		a, out := testApp(t)
+		var wantPort string
+		if editing {
+			a.worlds = []world{{"Saved", "localhost", 7631, true}}
+			a.event(uiEvent{"row", root, worldStart, ""})
+			a.event(uiEvent{"row", details, editWorld, ""})
+			wantPort = "7631"
+		} else {
+			a.event(uiEvent{"row", root, addWorld, ""})
+		}
+		a.event(uiEvent{"value", nameDialog, 0, "Changed"})
+		out.Reset()
+		a.event(uiEvent{"value", hostDialog, 0, "localhost"})
+		want := "value 12 " + hx("World port") + " " + hx(wantPort) + "\n"
+		if out.String() != want {
+			t.Errorf("editing=%t: want %q, got %q", editing, want, out.String())
+		}
+		for _, invalid := range []string{"", "words", "0", "65536"} {
+			out.Reset()
+			a.event(uiEvent{"value", portDialog, 0, invalid})
+			if a.dialog != portDialog || !strings.HasPrefix(out.String(), "value 12 ") {
+				t.Fatalf("editing=%t: invalid port escaped the port prompt: %q", editing, out.String())
+			}
+			if _, err := os.Stat(a.path); !os.IsNotExist(err) {
+				t.Fatalf("invalid port wrote world settings: %v", err)
+			}
+		}
+	}
+}
+
+func TestCancelTransportReturnsToWorldListWithoutSaving(t *testing.T) {
+	for _, mode := range []string{"add", "edit"} {
+		for _, cancel := range []uiEvent{{"row", tlsDialog, 3, ""}, {"closed", tlsDialog, 0, ""}} {
+			t.Run(mode+"/"+cancel.kind, func(t *testing.T) {
+				a, out := testApp(t)
+				saved := world{"Saved", "localhost", 7631, true}
+				a.worlds = []world{saved}
+				if err := saveWorlds(a.path, a.worlds); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "edit" {
+					a.event(uiEvent{"row", root, worldStart, ""})
+					a.event(uiEvent{"row", details, editWorld, ""})
+				} else {
+					a.event(uiEvent{"row", root, addWorld, ""})
+				}
+				a.event(uiEvent{"value", nameDialog, 0, "Discard this title"})
+				a.event(uiEvent{"value", hostDialog, 0, "192.0.2.10"})
+				a.event(uiEvent{"value", portDialog, 0, "1234"})
+				if a.dialog != tlsDialog {
+					t.Fatal("transport prompt not reached")
+				}
+				out.Reset()
+				a.event(cancel)
+				want := ""
+				if mode == "edit" {
+					want = "pop 1 0\n"
+				}
+				if a.dialog != 0 || a.screen != root || a.editIndex != -1 || a.editing != (world{}) || out.String() != want {
+					t.Fatalf("cancel did not discard edits and return to the world list: screen=%d dialog=%d commands=%q", a.screen, a.dialog, out.String())
+				}
+				loaded, err := loadWorlds(a.path)
+				if err != nil || len(loaded) != 1 || loaded[0] != saved || len(a.worlds) != 1 || a.worlds[0] != saved {
+					t.Fatalf("cancel modified saved worlds: %v %v", loaded, err)
+				}
+			})
+		}
+	}
+}
+
+func TestEarlierPromptCancelDiscardsDraftAndKeepsOrigin(t *testing.T) {
+	for _, origin := range []int{root, details} {
+		for _, stop := range []int{nameDialog, hostDialog, portDialog} {
+			a, out := testApp(t)
+			if origin == details {
+				a.worlds = []world{{"Saved", "localhost", 7631, true}}
+				a.event(uiEvent{"row", root, worldStart, ""})
+				a.event(uiEvent{"row", details, editWorld, ""})
+			} else {
+				a.event(uiEvent{"row", root, addWorld, ""})
+			}
+			if stop >= hostDialog {
+				a.event(uiEvent{"value", nameDialog, 0, "Draft"})
+			}
+			if stop == portDialog {
+				a.event(uiEvent{"value", hostDialog, 0, "localhost"})
+			}
+			if a.dialog != stop {
+				t.Fatalf("did not reach prompt %d", stop)
+			}
+			out.Reset()
+			a.event(uiEvent{"closed", stop, 0, ""})
+			if a.dialog != 0 || a.screen != origin || a.editIndex != -1 || a.editing != (world{}) || out.Len() != 0 {
+				t.Fatalf("cancel from screen %d prompt %d: dialog=%d screen=%d, commands=%q", origin, stop, a.dialog, a.screen, out.String())
+			}
+			if _, err := os.Stat(a.path); !os.IsNotExist(err) {
+				t.Fatalf("cancel wrote world settings: %v", err)
+			}
+		}
+	}
+}
+
 func TestNativeWorldWizardAndEditingWritesOnlyEndpoint(t *testing.T) {
 	a, out := testApp(t)
 	a.home()
@@ -42,10 +171,17 @@ func TestNativeWorldWizardAndEditingWritesOnlyEndpoint(t *testing.T) {
 		t.Fatal("missing native host label")
 	}
 }
-func TestAppDoesNotReplayAndCredentialPathNeverReachesHistoryOrUI(t *testing.T) {
+func TestLoginUsesCommandAndStaysInSessionWithoutReplay(t *testing.T) {
 	a, out := testApp(t)
 	l, w := tcpWorld(t)
 	a.worlds = []world{w}
+	if err := saveWorlds(a.path, a.worlds); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(a.path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	a.home()
 	a.event(uiEvent{"row", root, worldStart, ""})
 	a.event(uiEvent{"row", details, connectRow, ""})
@@ -55,16 +191,21 @@ func TestAppDoesNotReplayAndCredentialPathNeverReachesHistoryOrUI(t *testing.T) 
 	}
 	defer peer.Close()
 	a.onWire(nextEvent(t, a.connection))
-	a.event(uiEvent{"row", game, credentialRow, ""})
-	a.event(uiEvent{"value", credentialDialog, 0, "fixture-secret"})
+	const login = "connect fixture fixture-secret"
+	a.event(uiEvent{"commit", game, commandRow, login})
 	peer.SetReadDeadline(time.Now().Add(time.Second))
-	b := make([]byte, 16)
-	if _, e = io.ReadFull(peer, b); e != nil || string(b) != "fixture-secret\r\n" {
+	b := make([]byte, len(login)+2)
+	if _, e = io.ReadFull(peer, b); e != nil || string(b) != login+"\r\n" {
 		t.Fatalf("server read %q %v", b, e)
 	}
 	a.onWire(nextEvent(t, a.connection))
-	if len(a.history.commands) > 0 || strings.Contains(out.String(), hx("fixture-secret")) {
-		t.Fatal("credential leaked into native history or command output")
+	if got := a.history.commands; len(got) != 1 || got[0] != login {
+		t.Fatal("login was not treated as a normal command")
+	}
+	out.Reset()
+	a.event(uiEvent{"row", game, previousRow, ""})
+	if out.String() != "recall 2 "+hx(login)+"\n" {
+		t.Fatal("login was not recalled from in-memory history")
 	}
 	a.event(uiEvent{"commit", game, commandRow, "look"})
 	b = make([]byte, 6)
@@ -72,7 +213,7 @@ func TestAppDoesNotReplayAndCredentialPathNeverReachesHistoryOrUI(t *testing.T) 
 		t.Fatalf("server read %q %v", b, e)
 	}
 	a.onWire(nextEvent(t, a.connection))
-	if len(a.history.commands) != 1 || a.history.commands[0] != "look" {
+	if len(a.history.commands) != 2 || a.history.commands[1] != "look" {
 		t.Fatal(a.history.commands)
 	}
 	a.event(uiEvent{"row", game, reconnectRow, ""})
@@ -88,18 +229,25 @@ func TestAppDoesNotReplayAndCredentialPathNeverReachesHistoryOrUI(t *testing.T) 
 		t.Fatalf("expected no replay, got %v", e)
 	}
 	rows := a.transcript.rows()
-	if len(rows) != 2 || !rows[0].marker || rows[0].text != "Sent: look" || rows[1].marker || rows[1].text != "Connection restarted" {
-		t.Fatalf("credential or replay marker leaked after reconnect: %#v", rows)
+	if len(rows) != 3 || !rows[0].marker || rows[0].text != "Sent: "+login || !rows[1].marker || rows[1].text != "Sent: look" || rows[2].marker || rows[2].text != "Connection restarted" {
+		t.Fatalf("unexpected session transcript after reconnect: %#v", rows)
+	}
+	a.back()
+	if len(a.history.commands) != 0 || len(a.transcript.rows()) != 0 {
+		t.Fatal("leaving the world screen retained command text")
+	}
+	after, err := os.ReadFile(a.path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("sending commands changed the on-disk world settings: %v", err)
 	}
 }
 
-func TestOversizedCredentialIsNotSubmittedOrRemembered(t *testing.T) {
+func TestOversizedWorldFieldIsNotSaved(t *testing.T) {
 	a, out := testApp(t)
-	a.showGame(world{"Fixture", "localhost", 23, false})
+	a.event(uiEvent{"row", root, addWorld, ""})
 	out.Reset()
-	a.dialog = credentialDialog
-	a.event(uiEvent{"oversize", credentialDialog, 0, ""})
-	if a.dialog != notice || !strings.Contains(out.String(), hx("Input was too long. Nothing sent or saved.")) || len(a.history.commands) != 0 {
+	a.event(uiEvent{"oversize", nameDialog, 0, ""})
+	if a.dialog != notice || !strings.Contains(out.String(), hx("Input was too long. Nothing saved.")) || len(a.worlds) != 0 {
 		t.Fatal(out.String())
 	}
 }
@@ -228,14 +376,6 @@ func TestHistoryRecallsAcknowledgedCommandsAfterConsecutiveSocketWrites(t *testi
 	expect("recall 2 6c6f6f6b\n") // Already-written history is still available.
 	a.onWire(secondWrite)
 	expect("") // A late completion must not clear a recalled draft or move focus.
-	ui("row 2 5")
-	if a.dialog != credentialDialog {
-		t.Fatal("credential prompt did not open")
-	}
-	out.Reset()
-	ui("value 15 0 " + hx("fixture login"))
-	a.onWire(readWrite("fixture login"))
-	expect("")
 
 	if got := strings.Join(a.history.commands, "|"); got != "look|say hi" {
 		t.Fatalf("stored history: %q", got)
@@ -275,6 +415,19 @@ func TestSecondCommitOfSameTextRemainsAvailableForRetry(t *testing.T) {
 	}
 }
 
+func TestRemovedGameActionsAreInert(t *testing.T) {
+	a, out := testApp(t)
+	a.showGame(world{Name: "Fixture"})
+	a.ready = true
+	out.Reset()
+	for _, row := range []int{2, 5} { // Former Jump to latest and credential action IDs.
+		a.event(uiEvent{"row", game, row, ""})
+	}
+	if out.Len() != 0 || a.dialog != 0 {
+		t.Fatalf("removed action still responds: %q", out.String())
+	}
+}
+
 func TestIncomingTranscriptNeverCommandsCursorOrComposerChange(t *testing.T) {
 	a, out := testApp(t)
 	a.showGame(world{"Fixture", "localhost", 1234, false})
@@ -284,10 +437,5 @@ func TestIncomingTranscriptNeverCommandsCursorOrComposerChange(t *testing.T) {
 	got := out.String()
 	if !strings.Contains(got, "snapshot 0 ") || !strings.Contains(got, hx("Enter command: ")) || strings.Contains(got, "cursor") || strings.Contains(got, "setfield") {
 		t.Fatalf("unexpected paint: %s", got)
-	}
-	out.Reset()
-	a.event(uiEvent{"row", game, jumpRow, ""})
-	if !strings.Contains(out.String(), "snapshot 1 ") {
-		t.Fatal(out.String())
 	}
 }

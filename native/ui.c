@@ -15,9 +15,14 @@
 #define ROW_BYTES 480
 #define INPUT_BYTES 4096
 
-enum {ROOT=0, DETAILS=1, GAME=2, NAME=10, HOST=11, PORT=12, TLS=13, REMOVE=14, CREDENTIAL=15, NOTICE=16, NAV_MENU=17};
-enum {STATUS=1,JUMP=2,FIELD=9,BASE=8,FIRST_LINE=1000};
-enum {NAV_PREVIOUS=10,NAV_NEXT=11,FOCUS_LATEST=1};
+enum {ROOT=0, DETAILS=1, GAME=2, NAME=10, HOST=11, PORT=12, TLS=13, REMOVE=14, NOTICE=16, NAV_MENU=17};
+enum {STATUS=1,DISCONNECT=3,RECONNECT=4,PREVIOUS=6,NEXT=7,GAME_BACK=8,FIELD=9,FIRST_LINE=1000};
+enum {NAV_PREVIOUS=10,NAV_NEXT=11};
+static const BrtRow controls[]={
+    {DISCONNECT,"Disconnect"},{RECONNECT,"Reconnect"},{PREVIOUS,"Previous command"},
+    {NEXT,"Next command"},{GAME_BACK,"Back to world"}
+};
+enum {BASE=1+sizeof controls/sizeof *controls};
 /* Bread SDK native_runtime.h: Space chord = 0xF800 | dots (dot n is bit n-1). */
 enum {KEY_PREVIOUS_BLOCK=0xF806,KEY_NEXT_BLOCK=0xF830};
 struct line {uint32_t id;char text[ROW_BYTES+1];};
@@ -25,8 +30,7 @@ static BreadApp *app;
 static struct line shown[ROW_LIMIT],wanted[ROW_LIMIT];
 static size_t shown_n,wanted_n;
 static uint32_t anchor,focus_requested,menu_origin;
-static int game_open,waiting,held;
-static char status[384];
+static int game_open,waiting,command_committed;
 
 static void wipe(char *p,size_t n){volatile char *q=p;while(n--)*q++=0;}
 static void event(const char *tag,unsigned screen,unsigned row){printf("%s %u %u\n",tag,screen,row);fflush(stdout);}
@@ -64,11 +68,6 @@ static int number(char *s,uint32_t *out){
 static int text_token(char **p,char **text){*text=unhex(token(p));return *text?0:-1;}
 static int id_token(char **p,uint32_t *id){return number(token(p),id);}
 
-static int show_status(void){
-    char text[448];
-    snprintf(text,sizeof text,"%s%s",status,held?". Jump to latest for newer text.":"");
-    return bread_app_set_status(app,GAME,STATUS,text,0);
-}
 static int paint(void){
     if(!game_open||!waiting)return 0;
     BrtState state;
@@ -76,10 +75,7 @@ static int paint(void){
     if(!state.focused||state.current!=GAME||state.focus_transition||state.native_depth||bread_app_top(app)!=GAME)return 0;
     uint32_t target=focus_requested;
     size_t target_index=0;
-    if(target==FOCUS_LATEST){
-        target=wanted_n?wanted[wanted_n-1].id:STATUS;
-        target_index=wanted_n?BASE+wanted_n-1:0;
-    }else if(target==FIELD){
+    if(target==FIELD){
         target_index=BASE+wanted_n;
     }else if(target>=FIRST_LINE){
         size_t k=0;while(k<wanted_n&&wanted[k].id!=target)k++;
@@ -87,17 +83,19 @@ static int paint(void){
         if(k==wanted_n)target=0;
         else target_index=BASE+k;
     }
+    if(anchor==FIELD&&!target){
+        /* As in Bread Hermes, leave the SDK's focused EditPrompt alone.
+           Inserting/removing above it reindexes and can redraw the composer. */
+        return 0;
+    }
     if(anchor>=FIRST_LINE){
         const char *before=NULL,*after=NULL;
         for(size_t i=0;i<shown_n;i++)if(shown[i].id==anchor)before=shown[i].text;
         for(size_t i=0;i<wanted_n;i++)if(wanted[i].id==anchor)after=wanted[i].text;
         if(before&&(!after||strcmp(before,after))){
-            if(!target){
-                /* Do not delete/relabel a row currently being read or panned. */
-                if(!held){held=1;return show_status();}
-                return 0;
-            }
-            if(bread_app_cursor(app,GAME,JUMP-1)<0)return -1;
+            /* Do not delete/relabel a row currently being read or panned. */
+            if(!target)return 0;
+            if(bread_app_cursor(app,GAME,0)<0)return -1;
         }
     }
     size_t i=0,j=0,index=BASE;
@@ -114,7 +112,7 @@ static int paint(void){
         }
     }
     memcpy(shown,wanted,wanted_n*sizeof(*wanted));shown_n=wanted_n;waiting=0;focus_requested=0;
-    if(held){held=0;if(show_status()<0)return -1;}
+
     if(target){
         anchor=target;
         return bread_app_cursor(app,GAME,target_index);
@@ -122,7 +120,7 @@ static int paint(void){
     return 0;
 }
 static int snapshot(char *p,uint32_t target){
-    if(!game_open||(target>FOCUS_LATEST&&target!=FIELD&&target<FIRST_LINE))return -1;
+    if(!game_open||(target&&target!=FIELD&&target<FIRST_LINE))return -1;
     size_t n=0;uint32_t id=0,last=FIRST_LINE-1;
     while(*p){
         char *t;
@@ -131,7 +129,7 @@ static int snapshot(char *p,uint32_t target){
     }
     wanted_n=n;waiting=1;
     if(target)focus_requested=target;
-    /* Apply a user-requested jump before a later frame can supersede it. */
+    /* Apply explicit block navigation before a later frame can supersede it. */
     return target?paint():0;
 }
 static void bind_block_keys(void){
@@ -148,11 +146,10 @@ static void bind_block_keys(void){
     (void)bread_app_keys(app,GAME,keys,n,0);
 }
 static int start_game(void){
-    static const char *const labels[]={"Jump to latest","Disconnect","Reconnect","Send credential (not saved)","Previous command","Next command","Back to world"};
-    shown_n=wanted_n=0;anchor=STATUS;focus_requested=menu_origin=0;waiting=held=0;status[0]=0;
+    shown_n=wanted_n=0;anchor=STATUS;focus_requested=menu_origin=0;waiting=command_committed=0;
     if(bread_app_push(app,GAME,BREAD_SCREEN_MANUAL_BACK)<0||bread_app_add_status(app,GAME,STATUS,"Connecting",0)<0)return -1;
-    for(size_t i=0;i<sizeof labels/sizeof *labels;i++)if(bread_app_insert_row(app,GAME,i+1,(uint32_t)i+2,labels[i])<0)return -1;
-    /* Keep Command last so native validation does not advance to another row. */
+    for(size_t i=0;i<BASE-1;i++)if(bread_app_insert_row(app,GAME,i+1,controls[i].id,controls[i].label)<0)return -1;
+    /* Keep Command last; there is no ordinary successor after validation. */
     if(bread_app_add_text(app,GAME,FIELD,"Command","",0)<0)return -1;
     bind_block_keys();
     game_open=1;return 0;
@@ -167,6 +164,7 @@ static int command(char *p){
     if(!op||id_token(&p,&id)<0)return -1;
     if(!strcmp(op,"snapshot"))return snapshot(p,id);
     if(!strcmp(op,"home")&&id==ROOT)return bread_app_home(app);
+    if(!strcmp(op,"cursor")&&id==ROOT&&id_token(&p,&option)==0&&!option&&!*p)return bread_app_cursor(app,ROOT,0);
     if(!strcmp(op,"push")&&id==DETAILS)return bread_app_push(app,id,BREAD_SCREEN_MANUAL_BACK);
     if(!strcmp(op,"pop")&&(id==DETAILS||id==GAME)){
         int r=bread_app_pop(app,id);if(r>=0&&id==GAME)game_open=0;return r;
@@ -178,22 +176,21 @@ static int command(char *p){
         return bread_app_rows(app,id,rows,n);
     }
     if(!strcmp(op,"tls")&&id==TLS){
-        const BrtRow rows[]={{1,"Plain Telnet (not encrypted)"},{2,"Direct TLS (verify certificate)"}};
+        const BrtRow rows[]={{1,"Plain Telnet (not encrypted)"},{2,"Direct TLS (verify certificate)"},{3,"Cancel"}};
         if(id_token(&p,&option)<0||option>1)return -1;
-        if(bread_app_ask_choice(app,id,rows,2,option)<0)event("error",id,0);
+        if(bread_app_ask_choice(app,id,rows,sizeof rows/sizeof *rows,option)<0)event("error",id,0);
         return 0;
     }
     if(text_token(&p,&text)<0)return -1;
-    if(!strcmp(op,"value")&&(id==NAME||id==HOST||id==PORT||id==CREDENTIAL)){
+    if(!strcmp(op,"value")&&(id==NAME||id==HOST||id==PORT)){
         if(text_token(&p,&initial)<0)return -1;
-        int rc=bread_app_value(app,id,text,initial,id==CREDENTIAL?"Send credential":BREAD_TEXT_OK,BREAD_TEXT_CANCEL,id==CREDENTIAL?BRT_TEXT_SILENT:0);
-        if(rc<0&&id!=CREDENTIAL){event("error",id,0);return 0;}
-        return rc;
+        if(bread_app_value(app,id,text,initial,BREAD_TEXT_OK,BREAD_TEXT_CANCEL,0)<0)event("error",id,0);
+        return 0;
     }
     if(!strcmp(op,"message")&&id==NOTICE)return bread_app_message(app,id,text,0,0);
     if(!strcmp(op,"ask")&&id==REMOVE)return bread_app_ask(app,id,text,"Remove world",BREAD_TEXT_CANCEL,0);
     if(id!=GAME||!game_open)return -1;
-    if(!strcmp(op,"status")&&strlen(text)<sizeof status){memcpy(status,text,strlen(text)+1);return show_status();}
+    if(!strcmp(op,"status")&&strlen(text)<384)return bread_app_set_status(app,GAME,STATUS,text,0);
     if(!strcmp(op,"clear"))return clear_field(text);
     if(!strcmp(op,"recall")){
         if(bread_app_set_text(app,GAME,FIELD,text)<0)return -1;
@@ -202,7 +199,7 @@ static int command(char *p){
     return -1;
 }
 static void navigation_menu(uint32_t origin){
-    static const BrtRow choices[]={{NAV_PREVIOUS,"Previous command block"},{NAV_NEXT,"Next command block"},{JUMP,"Jump to latest"}};
+    static const BrtRow choices[]={{NAV_PREVIOUS,"Previous command block"},{NAV_NEXT,"Next command block"}};
     if(bread_app_top(app)!=GAME)return;
     menu_origin=origin;
     if(bread_app_ask_choice(app,NAV_MENU,choices,sizeof choices/sizeof *choices,0)<0)menu_origin=0;
@@ -210,13 +207,17 @@ static void navigation_menu(uint32_t origin){
 static void navigate(unsigned action,uint32_t origin){
     if(action==NAV_PREVIOUS)event("previous-block",GAME,origin);
     else if(action==NAV_NEXT)event("next-block",GAME,origin);
-    else if(action==JUMP)event("row",GAME,JUMP);
 }
 static void deliver(BreadEvent e){
+    if(e.kind!=BREAD_EVENT_FOCUSED)command_committed=0;
     switch(e.kind){
-    case BREAD_EVENT_FOCUSED:if(e.screen==GAME)anchor=e.row;break;
+    case BREAD_EVENT_FOCUSED:
+        if(e.screen==GAME)anchor=e.row;
+        if(e.screen!=GAME||e.row!=STATUS||e.value!=0)command_committed=0;
+        break;
     case BREAD_EVENT_ACTIVATED:
         if(e.screen==GAME&&e.row==FIELD){
+            command_committed=anchor==FIELD;
             char b[INPUT_BYTES+1]={0};int n=bread_app_text_value(app,GAME,FIELD,b,sizeof b);
             if(n>=0&&(size_t)n<sizeof b)send_value("commit",GAME,FIELD,b);
             else (void)bread_app_set_status(app,GAME,STATUS,"Command is too long; nothing sent",0);
@@ -236,7 +237,7 @@ static void deliver(BreadEvent e){
         if(e.screen==NAV_MENU){if(game_open)navigate(e.row,menu_origin);menu_origin=0;break;}
         if(e.screen==TLS&&e.row){event("row",TLS,e.row);break;}
         if(e.screen==REMOVE&&e.value==1){send_value("value",REMOVE,0,"");break;}
-        if(e.value==1&&(e.screen==NAME||e.screen==HOST||e.screen==PORT||e.screen==CREDENTIAL)){
+        if(e.value==1&&(e.screen==NAME||e.screen==HOST||e.screen==PORT)){
             char b[INPUT_BYTES+1]={0};int n=bread_app_value_text(app,e.screen,b,sizeof b);
             if(n>=0&&(size_t)n<sizeof b)send_value("value",e.screen,0,b);
             else event("oversize",e.screen,0);
@@ -245,6 +246,23 @@ static void deliver(BreadEvent e){
         break;
     default:break;
     }
+}
+
+static int finish_events(void){
+    /* The runtime releases the commit and stock validation's focus event
+       together. Correct the last-to-first wrap only in this drain, before any
+       clear or transcript update. A newer focus, action or overlay wins. */
+    int wrapped=command_committed&&anchor==STATUS;
+    command_committed=0;
+    if(wrapped&&game_open&&!focus_requested&&bread_app_top(app)==GAME){
+        BrtState state;
+        if(bread_app_state(app,&state)<0)return -1;
+        if(state.focused&&state.current==GAME&&!state.focus_transition&&!state.native_depth){
+            if(bread_app_cursor(app,GAME,BASE+shown_n)<0)return -1;
+            anchor=FIELD;
+        }
+    }
+    return paint();
 }
 
 #ifndef BREAD_UI_FIXTURE
@@ -272,7 +290,7 @@ int main(void){
         /* A same-ID retry can already be in stdin, but the SDK keeps the
            answered value container until the next poll. */
         if(wizard_value_answered)continue;
-        if(paint()<0){exit_code=3;break;}
+        if(finish_events()<0){exit_code=3;break;}
         for(unsigned budget=0;budget<32&&ok;budget++){
             char b[4096];ssize_t got=read(STDIN_FILENO,b,sizeof b);
             if(got<0){if(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR){ok=0;exit_code=3;}break;}
