@@ -24,7 +24,7 @@ static const BrtRow controls[]={
 };
 enum {BASE=1+sizeof controls/sizeof *controls};
 /* Bread SDK native_runtime.h: Space chord = 0xF800 | dots (dot n is bit n-1). */
-enum {KEY_PREVIOUS_BLOCK=0xF806,KEY_NEXT_BLOCK=0xF830};
+enum {KEY_PREVIOUS_BLOCK=0xF806,KEY_NEXT_BLOCK=0xF830,KEY_PREVIOUS=0xF805,KEY_NEXT=0xF828};
 struct line {uint32_t id;char text[ROW_BYTES+1];};
 static BreadApp *app;
 static struct line shown[ROW_LIMIT-1],tail,wanted[ROW_LIMIT];
@@ -152,17 +152,23 @@ static int snapshot(char *p,uint32_t target){
     /* Apply explicit block navigation before a later frame can supersede it. */
     return target?paint():0;
 }
-static void bind_block_keys(void){
-    static const uint32_t candidates[]={KEY_PREVIOUS_BLOCK,KEY_NEXT_BLOCK};
+static void bind_game_keys(void){
+    static const uint32_t candidates[]={KEY_PREVIOUS_BLOCK,KEY_NEXT_BLOCK,KEY_PREVIOUS,KEY_NEXT};
     static const char *const contexts[]={"PlatformBaseApp","BaseApp","baker","Container","Prompt","BasicAction","BaseBookshelf"};
-    uint32_t keys[2];size_t n=0;
+    uint32_t keys[sizeof candidates/sizeof *candidates];size_t n=0;
     for(size_t i=0;i<sizeof candidates/sizeof *candidates;i++){
         size_t j=0;char binding[96];
         while(j<sizeof contexts/sizeof *contexts&&bread_app_key_command(app,candidates[i],contexts[j],binding,sizeof binding)==0)j++;
         /* Never take an existing native binding or one we cannot verify. */
-        if(j==sizeof contexts/sizeof *contexts)keys[n++]=candidates[i];
+        if(j<sizeof contexts/sizeof *contexts)continue;
+        /* Command is a single-line EditPrompt, not MultilineEditPrompt or a
+           content reader. Only the latter own these chords on the NLS.
+           The SDK bypasses capture in active editing. */
+        if((candidates[i]==KEY_PREVIOUS||candidates[i]==KEY_NEXT)&&
+           bread_app_key_command(app,candidates[i],"EditPrompt",binding,sizeof binding)!=0)continue;
+        keys[n++]=candidates[i];
     }
-    /* The context menu stays available if the runtime refuses the keys. */
+    /* The buttons and block menu stay available if the runtime refuses the keys. */
     (void)bread_app_keys(app,GAME,keys,n,0);
 }
 static int start_game(void){
@@ -172,7 +178,7 @@ static int start_game(void){
     if(bread_app_insert_row(app,GAME,BASE,TAIL,tail.text)<0)return -1;
     /* Keep Command last; there is no ordinary successor after validation. */
     if(bread_app_add_text(app,GAME,FIELD,"Command","",0)<0)return -1;
-    bind_block_keys();
+    bind_game_keys();
     game_open=1;return 0;
 }
 static int clear_field(const char *sent){
@@ -254,6 +260,8 @@ static void deliver(BreadEvent e){
         if(game_open&&e.screen==GAME&&bread_app_top(app)==GAME){
             if(e.value==KEY_PREVIOUS_BLOCK)navigate(NAV_PREVIOUS,e.row);
             if(e.value==KEY_NEXT_BLOCK)navigate(NAV_NEXT,e.row);
+            if(e.row==FIELD&&e.value==KEY_PREVIOUS)event("row",GAME,PREVIOUS);
+            if(e.row==FIELD&&e.value==KEY_NEXT)event("row",GAME,NEXT);
         }
         break;
     case BREAD_EVENT_BACK:event("back",e.screen,0);break;

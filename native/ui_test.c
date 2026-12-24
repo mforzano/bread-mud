@@ -10,8 +10,8 @@ static uint32_t rows[BASE+ROW_LIMIT+1];
 static char row_text[BASE+ROW_LIMIT+1][ROW_BYTES+1];
 static const char *field_value="newer draft";
 static char status_text[512],field_text[INPUT_BYTES+1];
-static int key_collision,key_error;
-static uint32_t registered[2];
+static int key_collision,key_error,history_collision,history_error;
+static uint32_t registered[4];
 static size_t registered_count;
 static unsigned menus;
 static uint32_t physical_row=STATUS;
@@ -62,15 +62,17 @@ int bread_app_ask_choice(BreadApp *a,uint32_t s,const BrtRow *r,size_t n,size_t 
     menus++;top=s;return 0;
 }
 int bread_app_key_command(BreadApp *a,uint32_t code,const char *context,char *out,size_t size){
-    assert(code==0xF806||code==0xF830);
+    assert(code==0xF806||code==0xF830||code==0xF805||code==0xF828);
     if(key_error&&code==0xF830)return -1;
-    if(key_collision&&code==0xF806&&!strcmp(context,"Container")){
+    if(history_error&&code==0xF828&&!strcmp(context,"PlatformBaseApp"))return -1;
+    if((key_collision&&code==0xF806&&!strcmp(context,"Container"))||
+       (history_collision&&code==0xF805&&!strcmp(context,"EditPrompt"))){
         snprintf(out,size,"NativeAction");return 1;
     }
     return 0;
 }
 int bread_app_keys(BreadApp *a,uint32_t s,const uint32_t *keys,size_t n,unsigned flags){
-    assert(s==GAME&&n<=2&&!flags);
+    assert(s==GAME&&n<=sizeof registered/sizeof *registered&&!flags);
     registered_count=n;memcpy(registered,keys,n*sizeof *keys);return 0;
 }
 NOOP(bread_app_value,(BreadApp *a,uint32_t s,const char *l,const char *v,const char *y,const char *n,unsigned f))
@@ -259,7 +261,57 @@ static void test_transport_choices(void){
     }
     top=GAME;
 }
-int main(void){
+static int firmware_chord(uint32_t code){
+    /* The pinned SDK list hook captures only registered press codes, emits
+       the native focused row, and bypasses an active editor. */
+    if(top!=GAME||active_draft)return 0;
+    for(size_t i=0;i<registered_count;i++)if(registered[i]==code){
+        deliver((BreadEvent){BREAD_EVENT_KEY,GAME,physical_row,(int32_t)code});
+        return 1;
+    }
+    return 0;
+}
+static void expect_recall(const char *text){
+    char frame[256];
+    assert(fgets(frame,sizeof frame,stdin));
+    frame[strcspn(frame,"\r\n")]=0;
+    assert(!strncmp(frame,"recall 2 ",9));
+    cmd(frame);
+    assert(!strcmp(field_value,text)&&physical_row==FIELD);
+}
+static void history_key_roundtrip(void){
+    cmd("game 2 0");
+    firmware_focus(FIELD,(int)field_index());
+    assert(firmware_chord(0xF828)); // Next at the newest position changes nothing.
+    active_draft="unsent edit";
+    assert(!firmware_chord(0xF805)&&!firmware_chord(0xF828));
+    assert(!strcmp(active_draft,"unsent edit")&&!strcmp(field_value,"newer draft"));
+    active_draft=NULL;
+    firmware_focus(TAIL,BASE);
+    (void)firmware_chord(0xF805); // Outside Command never recalls history.
+    firmware_focus(FIELD,(int)field_index());
+    assert(firmware_chord(0xF805)); // Previous with no history also changes nothing.
+    puts("history-fixture-ready");fflush(stdout);
+    assert(firmware_chord(0xF805));expect_recall("say hi");
+    assert(firmware_chord(0xF805));expect_recall("look");
+    assert(firmware_chord(0xF828));expect_recall("say hi");
+    assert(firmware_chord(0xF828));expect_recall("");
+    assert(rows[BASE-3]==PREVIOUS&&rows[BASE-2]==NEXT);
+    firmware_focus(PREVIOUS,BASE-3);
+    deliver((BreadEvent){BREAD_EVENT_ACTIVATED,GAME,PREVIOUS,0});expect_recall("say hi");
+    firmware_focus(NEXT,BASE-2);
+    deliver((BreadEvent){BREAD_EVENT_ACTIVATED,GAME,NEXT,0});expect_recall("");
+    assert(!status_updates&&clears==2&&!menus);
+    row_count=0;history_collision=history_error=1;
+    cmd("game 2 0");
+    firmware_focus(FIELD,(int)field_index());
+    assert(!firmware_chord(0xF805)&&!firmware_chord(0xF828));
+    assert(registered_count==2&&registered[0]==0xF806&&registered[1]==0xF830);
+    deliver((BreadEvent){BREAD_EVENT_MENU,GAME,FIELD,0});assert(menus==1&&top==NAV_MENU);
+    puts("history-fixture-passed");
+}
+int main(int argc,char **argv){
+ if(argc==2&&!strcmp(argv[1],"--history-keys")){history_key_roundtrip();return 0;}
  for(int saved=0;saved<=1;saved++)
      for(int resume_first=0;resume_first<=1;resume_first++)
          test_initial_root_presentation(saved,resume_first);
@@ -274,7 +326,7 @@ int main(void){
  test_enter_and_async_output(0);
  row_count=inserts=removes=labels=cursors=clears=status_updates=composer_reindexes=0;physical_row=STATUS;
  cmd("game 2 0");assert(rows[row_count-1]==FIELD&&!cursors);
- assert(registered_count==2&&registered[0]==0xF806&&registered[1]==0xF830);
+ assert(registered_count==4&&registered[0]==0xF806&&registered[1]==0xF830&&registered[2]==0xF805&&registered[3]==0xF828);
  char old_prompt[]="value 15 54657374 -", old_target[]="snapshot 1";
  assert(command(old_prompt)<0&&command(old_target)<0);
  cmd("status 2 5265616479");
@@ -346,7 +398,7 @@ int main(void){
  assert(rows[last_cursor]==FIELD&&anchor==FIELD);
 
  // A bound or unknown native key is never taken, but the menu still works.
- key_collision=1;key_error=1;row_count=0;
+ key_collision=1;key_error=1;history_collision=1;history_error=1;row_count=0;
  cmd("game 2 0");assert(registered_count==0);
  deliver((BreadEvent){BREAD_EVENT_MENU,GAME,FIELD,0});assert(menus==3);
  top=GAME;deliver((BreadEvent){BREAD_EVENT_CLOSED,17,0,0});
