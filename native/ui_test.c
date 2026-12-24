@@ -19,14 +19,31 @@ static unsigned composer_reindexes;
 static unsigned focused_relabels;
 static const char *active_draft;
 static uint32_t root_ids[4];
+static char root_labels[4][ROW_BYTES+1],root_display[ROW_BYTES+1];
 static size_t root_count,root_cursor;
+static unsigned root_displays,root_cursor_writes;
+static int root_visible;
+
+/* The pinned SDK's setIndex is not a draw. rebuild_rows and set_cursor_now
+   call displayCurrentItem only if the root is visible; the firmware also
+   calls it on resume. An empty root can present the application title. */
+static void root_draw(void){
+    const char *label=root_count?root_labels[root_cursor]:"Bread MUD";
+    snprintf(root_display,sizeof root_display,"%s",label);
+    root_displays++;
+}
 
 #define NOOP(name,args) int name args {assert(!"unexpected SDK call");return -1;}
 NOOP(bread_app_home,(BreadApp *a))
 int bread_app_rows(BreadApp *a,uint32_t s,const BrtRow *r,size_t n){
     assert(s==ROOT&&n<=sizeof root_ids/sizeof *root_ids);
-    for(size_t i=0;i<n;i++)root_ids[i]=r[i].id;
-    root_count=n;root_cursor=1; // Simulate a native list rebuild keeping its prior index.
+    for(size_t i=0;i<n;i++){
+        root_ids[i]=r[i].id;
+        snprintf(root_labels[i],sizeof root_labels[i],"%s",r[i].label);
+    }
+    root_count=n;
+    if(root_count&&root_cursor>=root_count)root_cursor=root_count-1;
+    if(root_count&&root_visible)root_draw();
     return 0;
 }
 NOOP(bread_app_pop,(BreadApp *a,uint32_t s))
@@ -92,7 +109,11 @@ int bread_app_label(BreadApp *a,uint32_t s,size_t i,const char *t){
     snprintf(row_text[i],sizeof row_text[i],"%s",t);labels++;return 0;
 }
 int bread_app_cursor(BreadApp *a,uint32_t s,size_t i){
-    if(s==ROOT){assert(i<root_count);root_cursor=i;return 0;}
+    if(s==ROOT){
+        assert(i<root_count);root_cursor=i;root_cursor_writes++;
+        if(root_visible)root_draw();
+        return 0;
+    }
     assert(s==GAME&&i<row_count);cursors++;last_cursor=i;physical_row=rows[i];return 0;
 }
 int bread_app_set_status(BreadApp *a,uint32_t s,uint32_t i,const char *t,int announce){assert(s==GAME&&i==STATUS&&!announce);status_updates++;snprintf(status_text,sizeof status_text,"%s",t);return 0;}
@@ -191,16 +212,40 @@ static void test_enter_and_async_output(int wraps){
     assert(firmware_up(0xF801)==BASE&&finish_events()==0&&physical_row==1000);
     assert(!strcmp(row_text[row_count-2],"Late")&&cursors==after_enter);
 }
-static void test_initial_root_focus(void){
+static void root_resume(void){root_visible=1;root_draw();}
+static void root_down(void){
+    assert(root_visible&&root_cursor+1<root_count);
+    root_cursor++;root_draw();
+    deliver((BreadEvent){BREAD_EVENT_FOCUSED,ROOT,root_ids[root_cursor],(int)root_cursor});
+}
+static void test_initial_root_presentation(int saved,int resume_first){
     top=ROOT;
-    cmd("rows 0 100 4669727374 101 5365636f6e64 1 41646420776f726c64 2 4d61696e206d656e75");
-    assert(root_ids[root_cursor]==101);
+    root_count=root_cursor=root_displays=root_cursor_writes=0;
+    root_display[0]=0;root_visible=0;
+    if(resume_first){
+        root_resume();
+        assert(!strcmp(root_display,"Bread MUD")&&root_displays==1);
+    }
+    cmd(saved?"rows 0 100 4669727374 101 5365636f6e64 1 41646420776f726c64 2 4d61696e206d656e75"
+             :"rows 0 1 41646420776f726c64 2 4d61696e206d656e75");
     cmd("cursor 0 0");
-    assert(root_ids[root_cursor]==100&&top==ROOT);
-    cmd("rows 0 1 41646420776f726c64 2 4d61696e206d656e75");
-    assert(root_ids[root_cursor]==2);
-    cmd("cursor 0 0");
-    assert(root_ids[root_cursor]==1&&top==ROOT);
+    assert(root_ids[root_cursor]==(saved?100u:1u)&&top==ROOT);
+    if(!resume_first){
+        assert(root_displays==0&&!*root_display);
+        root_resume();
+        assert(root_displays==1);
+    }
+    /* No key or activation required to replace the title. */
+    assert(!strcmp(root_display,saved?"First":"Add world"));
+    root_visible=0;root_resume(); /* Ordinary reopen, same initial row. */
+    assert(!strcmp(root_display,saved?"First":"Add world"));
+    root_down(); /* Explicit later navigation is a separate firmware draw. */
+    assert(!strcmp(root_display,saved?"Second":"Main menu"));
+    unsigned draws=root_displays;
+    for(int i=0;i<4;i++)assert(finish_events()==0);
+    assert(root_cursor==1&&root_cursor_writes==1&&root_displays==draws);
+    root_visible=0;root_resume();
+    assert(!strcmp(root_display,saved?"Second":"Main menu"));
     top=GAME;
 }
 static void test_transport_choices(void){
@@ -215,7 +260,10 @@ static void test_transport_choices(void){
     top=GAME;
 }
 int main(void){
- test_initial_root_focus();
+ for(int saved=0;saved<=1;saved++)
+     for(int resume_first=0;resume_first<=1;resume_first++)
+         test_initial_root_presentation(saved,resume_first);
+ puts("Native bridge: saved/empty first display, cold focus order, reopen and explicit later navigation passed");
  test_transport_choices();
  test_ordinary_up(0);
  row_count=inserts=removes=labels=cursors=clears=status_updates=composer_reindexes=0;physical_row=STATUS;
