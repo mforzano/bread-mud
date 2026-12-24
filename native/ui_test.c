@@ -7,6 +7,7 @@ static uint32_t top=GAME;
 static unsigned inserts,removes,labels,cursors,clears,status_updates;
 static size_t last_cursor,row_count;
 static uint32_t rows[BASE+ROW_LIMIT+1];
+static char row_text[BASE+ROW_LIMIT+1][ROW_BYTES+1];
 static const char *field_value="newer draft";
 static char status_text[512],field_text[INPUT_BYTES+1];
 static int key_collision,key_error;
@@ -15,6 +16,8 @@ static size_t registered_count;
 static unsigned menus;
 static uint32_t physical_row=STATUS;
 static unsigned composer_reindexes;
+static unsigned focused_relabels;
+static const char *active_draft;
 static uint32_t root_ids[4];
 static size_t root_count,root_cursor;
 
@@ -60,7 +63,7 @@ int bread_app_state(BreadApp *a,BrtState *s){*s=(BrtState){.focused=1,.current=t
 int bread_app_push(BreadApp *a,uint32_t s,unsigned f){assert(s==GAME&&f==BREAD_SCREEN_MANUAL_BACK&&!row_count);return 0;}
 int bread_app_add_status(BreadApp *a,uint32_t s,uint32_t i,const char *t,unsigned f){assert(s==GAME&&i==STATUS&&!row_count);rows[row_count++]=i;return 0;}
 int bread_app_add_text(BreadApp *a,uint32_t s,uint32_t i,const char *l,const char *v,unsigned f){
-    assert(s==GAME&&i==FIELD&&row_count==BASE&&!strcmp(l,"Command")&&!*v&&!f);rows[row_count++]=i;return 0;
+    assert(s==GAME&&i==FIELD&&!strcmp(l,"Command")&&!*v&&!f);rows[row_count++]=i;return 0;
 }
 int bread_app_insert_row(BreadApp *a,uint32_t s,size_t i,uint32_t r,const char *t){
     assert(s==GAME&&i<=row_count&&row_count<sizeof rows/sizeof *rows);
@@ -71,15 +74,23 @@ int bread_app_insert_row(BreadApp *a,uint32_t s,size_t i,uint32_t r,const char *
     /* NativeRuntime's addPrompt can redraw the row taking the old index before
        keep_focus reindexes a focused composer. */
     if(physical_row==FIELD&&i<row_count)composer_reindexes++;
+    memmove(row_text+i+1,row_text+i,(row_count-i)*sizeof *row_text);
+    snprintf(row_text[i],sizeof row_text[i],"%s",t);
     memmove(rows+i+1,rows+i,(row_count-i)*sizeof *rows);rows[i]=r;row_count++;
     if(r>=FIRST_LINE)inserts++;
     return 0;
 }
 int bread_app_remove_row(BreadApp *a,uint32_t s,size_t i){
     assert(s==GAME&&i>=BASE&&i+1<row_count);
-    row_count--;memmove(rows+i,rows+i+1,(row_count-i)*sizeof *rows);removes++;return 0;
+    assert(rows[i]!=physical_row&&"SDK would replace the focused row");
+    if(physical_row==FIELD)composer_reindexes++;
+    row_count--;memmove(rows+i,rows+i+1,(row_count-i)*sizeof *rows);
+    memmove(row_text+i,row_text+i+1,(row_count-i)*sizeof *row_text);removes++;return 0;
 }
-int bread_app_label(BreadApp *a,uint32_t s,size_t i,const char *t){assert(s==GAME&&i>=BASE);labels++;return 0;}
+int bread_app_label(BreadApp *a,uint32_t s,size_t i,const char *t){
+    assert(s==GAME&&i>=BASE&&i<row_count);if(rows[i]==physical_row)focused_relabels++;
+    snprintf(row_text[i],sizeof row_text[i],"%s",t);labels++;return 0;
+}
 int bread_app_cursor(BreadApp *a,uint32_t s,size_t i){
     if(s==ROOT){assert(i<root_count);root_cursor=i;return 0;}
     assert(s==GAME&&i<row_count);cursors++;last_cursor=i;physical_row=rows[i];return 0;
@@ -88,17 +99,62 @@ int bread_app_set_status(BreadApp *a,uint32_t s,uint32_t i,const char *t,int ann
 int bread_app_text_value(BreadApp *a,uint32_t s,uint32_t i,char *b,size_t n){assert(s==GAME&&i==FIELD);return snprintf(b,n,"%s",field_value);}
 int bread_app_set_text(BreadApp *a,uint32_t s,uint32_t i,const char *t){
     assert(s==GAME&&i==FIELD&&strlen(t)<sizeof field_text);
+    /* SDK changes only the committed value when an active edit differs. */
+    assert(!active_draft||strcmp(active_draft,field_value));
     strcpy(field_text,t);field_value=field_text;if(!*t)clears++;return 0;
 }
-static void cmd(const char *s){char b[128];assert(snprintf(b,sizeof b,"%s",s)<(int)sizeof b);assert(command(b)==0);assert(paint()==0);}
+static void cmd(const char *s){char b[IPC_LIMIT];assert(snprintf(b,sizeof b,"%s",s)<(int)sizeof b);assert(command(b)==0);assert(paint()==0);}
 static void firmware_focus(uint32_t row, int index){
     assert(index>=0&&rows[index]==row);physical_row=row;
     deliver((BreadEvent){BREAD_EVENT_FOCUSED,GAME,row,index});
 }
+static size_t physical_index(void){
+    size_t i=0;while(i<row_count&&rows[i]!=physical_row)i++;
+    assert(i<row_count);return i;
+}
+static size_t firmware_up(uint32_t code){
+    /* SDK does not emit KEY for uncaptured Space+dot 1. The firmware follows
+       Container.PrevLine and displays its destination before FOCUSED. */
+    assert(code==0xF801);
+    for(size_t i=0;i<registered_count;i++)assert(registered[i]!=code);
+    size_t from=physical_index();assert(from>0);
+    firmware_focus(rows[from-1],(int)from-1);
+    return from-1;
+}
+static void test_ordinary_up(int full){
+    cmd("game 2 0");
+    char old[2048]="snapshot 0", next[2048]="snapshot 0";
+    unsigned first=1000, end=first+(full?ROW_LIMIT:2);
+    for(unsigned id=first;id<end;id++){
+        snprintf(old+strlen(old),sizeof old-strlen(old)," %u 4f6c64",id);
+        if(!full||id>=first+2)snprintf(next+strlen(next),sizeof next-strlen(next)," %u 4f6c64",id);
+    }
+    snprintf(next+strlen(next),sizeof next-strlen(next)," %u 53656e74 %u 5265706c79",end,end+1);
+    cmd(old);
+    firmware_focus(FIELD,(int)row_count-1);
+    unsigned before_cursor=cursors,before_status=status_updates,before_reindex=composer_reindexes;
+    field_value="look";
+    deliver((BreadEvent){BREAD_EVENT_ACTIVATED,GAME,FIELD,0});
+    assert(finish_events()==0);
+    active_draft="newer draft"; /* Re-enter edit and type before the write completes. */
+    cmd("clear 2 6c6f6f6b");
+    cmd(next);
+    assert(physical_row==FIELD&&cursors==before_cursor&&status_updates==before_status);
+    assert(composer_reindexes==before_reindex&&!strcmp(active_draft,"newer draft"));
+    field_value=active_draft;active_draft=NULL; /* Native leave-edit keeps the draft. */
+    size_t read=firmware_up(0xF801);
+    assert(!strcmp(row_text[read],"Reply")&&"ordinary Up displayed the pre-send transcript tail");
+    assert(finish_events()==0&&physical_index()==row_count-2);
+    read=firmware_up(0xF801);
+    assert(!strcmp(row_text[read],"Sent")&&finish_events()==0);
+    assert(cursors==before_cursor&&status_updates==before_status&&!strcmp(field_value,"newer draft"));
+    assert(row_count==BASE+(full?ROW_LIMIT:4)+1);
+    for(size_t i=BASE;i<row_count-2;i++)assert(rows[i]==first+(full?2:0)+i-BASE);
+}
 static void test_enter_and_async_output(int wraps){
     cmd("game 2 0");
     cmd("status 2 436f6e6e65637465642c206e6f7420656e63727970746564");
-    firmware_focus(FIELD,BASE);
+    firmware_focus(FIELD,(int)row_count-1);
     field_value="look";
     /* NativeRuntime reports activation before stock validation, then hands
        out the settled batch, including a focus event if stock wraps to row 0. */
@@ -112,20 +168,28 @@ static void test_enter_and_async_output(int wraps){
     cmd("snapshot 0 1000 53656e743a206c6f6f6b");
     cmd("snapshot 0 1000 53656e743a206c6f6f6b 1001 5265706c79");
     assert(physical_row==FIELD&&cursors==after_enter&&!composer_reindexes);
+    assert(!strcmp(row_text[row_count-2],"Reply"));
     firmware_focus(STATUS,0);
-    assert(paint()==0&&inserts==2&&physical_row==STATUS);
+    assert(paint()==0&&row_count==BASE+3&&physical_row==STATUS);
 
     /* Later motion in the same drain wins (FOCUSED may be coalesced), and a
        delayed clear for this send must not re-focus or erase a later draft. */
     firmware_focus(FIELD,BASE+2);
     field_value="look";
     deliver((BreadEvent){BREAD_EVENT_ACTIVATED,GAME,FIELD,0});
-    firmware_focus(1001,BASE+1);
-    assert(finish_events()==0&&physical_row==1001&&cursors==after_enter);
+    uint32_t tail_row=rows[BASE+1];
+    firmware_focus(tail_row,BASE+1);
+    assert(finish_events()==0&&physical_row==tail_row&&cursors==after_enter);
     field_value="newer draft";
     cmd("clear 2 6c6f6f6b");
+    unsigned relabels=focused_relabels;
+    /* Same-ID streaming update and new row both wait while tail is being read. */
+    cmd("snapshot 0 1000 53656e743a206c6f6f6b 1001 5265706c7920636f6e74696e756564");
+    assert(!strcmp(row_text[BASE+1],"Reply"));
     cmd("snapshot 0 1000 53656e743a206c6f6f6b 1001 5265706c79 1002 4c617465");
-    assert(physical_row==1001&&cursors==after_enter&&!strcmp(field_value,"newer draft"));
+    assert(physical_row==tail_row&&cursors==after_enter&&focused_relabels==relabels&&!strcmp(field_value,"newer draft"));
+    assert(firmware_up(0xF801)==BASE&&finish_events()==0&&physical_row==1000);
+    assert(!strcmp(row_text[row_count-2],"Late")&&cursors==after_enter);
 }
 static void test_initial_root_focus(void){
     top=ROOT;
@@ -153,27 +217,31 @@ static void test_transport_choices(void){
 int main(void){
  test_initial_root_focus();
  test_transport_choices();
+ test_ordinary_up(0);
+ row_count=inserts=removes=labels=cursors=clears=status_updates=composer_reindexes=0;physical_row=STATUS;
+ test_ordinary_up(1);
+ row_count=inserts=removes=labels=cursors=clears=status_updates=composer_reindexes=0;physical_row=STATUS;
  test_enter_and_async_output(1);
- row_count=inserts=cursors=clears=status_updates=composer_reindexes=0;physical_row=STATUS;
+ row_count=inserts=removes=labels=cursors=clears=status_updates=composer_reindexes=0;physical_row=STATUS;
  test_enter_and_async_output(0);
- row_count=inserts=cursors=clears=status_updates=composer_reindexes=0;physical_row=STATUS;
+ row_count=inserts=removes=labels=cursors=clears=status_updates=composer_reindexes=0;physical_row=STATUS;
  cmd("game 2 0");assert(rows[row_count-1]==FIELD&&!cursors);
  assert(registered_count==2&&registered[0]==0xF806&&registered[1]==0xF830);
  char old_prompt[]="value 15 54657374 -", old_target[]="snapshot 1";
  assert(command(old_prompt)<0&&command(old_target)<0);
  cmd("status 2 5265616479");
- cmd("snapshot 0 1000 4f6c64 1001 50617274");assert(inserts==2&&!cursors&&!labels);
- deliver((BreadEvent){BREAD_EVENT_FOCUSED,GAME,1000,BASE});
- cmd("snapshot 0 1000 4f6c64 1001 50617274 1002 4e6577");assert(inserts==3&&!cursors&&!removes);
+ cmd("snapshot 0 1000 4f6c64 1001 50617274");assert(inserts==1&&!cursors&&labels==1);
+ firmware_focus(1000,BASE);
+ cmd("snapshot 0 1000 4f6c64 1001 50617274 1002 4e6577");assert(inserts==2&&!cursors&&!removes);
  cmd("snapshot 0 1001 50617274 1002 4e6577");assert(!removes&&!cursors&&!strcmp(status_text,"Ready"));
- deliver((BreadEvent){BREAD_EVENT_FOCUSED,GAME,1001,BASE+1});assert(paint()==0&&removes==1&&!cursors);
- cmd("snapshot 0 1001 5061727469616c 1002 4e6577");assert(!labels);
- cmd("snapshot 1002 1001 5061727469616c 1002 4e6577");assert(labels==1&&cursors==2&&last_cursor==BASE+1);
- deliver((BreadEvent){BREAD_EVENT_FOCUSED,GAME,FIELD,BASE+2});
- cmd("snapshot 0 1002 4e6577 1003 4d6f7265");assert(removes==1&&inserts==3&&cursors==2&&!clears);
- deliver((BreadEvent){BREAD_EVENT_FOCUSED,GAME,STATUS,0});
- assert(finish_events()==0&&removes==2&&inserts==4&&cursors==2);
- deliver((BreadEvent){BREAD_EVENT_FOCUSED,GAME,FIELD,BASE+2});
+ firmware_focus(1001,BASE+1);assert(paint()==0&&removes==1&&!cursors);
+ cmd("snapshot 0 1001 5061727469616c 1002 4e6577");assert(labels==2);
+ cmd("snapshot 1002 1001 5061727469616c 1002 4e6577");assert(labels==3&&cursors==2&&last_cursor==BASE+1);
+ firmware_focus(FIELD,BASE+2);
+ cmd("snapshot 0 1002 4e6577 1003 4d6f7265");assert(removes==1&&inserts==2&&cursors==2&&!clears);
+ firmware_focus(STATUS,0);
+ assert(finish_events()==0&&removes==2&&inserts==3&&cursors==2);
+ firmware_focus(FIELD,BASE+2);
  assert(rows[row_count-1]==FIELD&&anchor==FIELD);
  unsigned before_status=status_updates,before_cursor=cursors;
  field_value=" look ";
@@ -184,7 +252,7 @@ int main(void){
  field_value="newer draft";
  cmd("clear 2 206c6f6f6b20");
  assert(clears==1&&!strcmp(field_value,"newer draft")&&anchor==FIELD);
- deliver((BreadEvent){BREAD_EVENT_FOCUSED,GAME,1003,BASE+1});
+ firmware_focus(rows[BASE+1],BASE+1);
  cmd("clear 2 206c6f6f6b20");
  assert(clears==1&&!strcmp(field_value,"newer draft")&&anchor==1003);
  assert(status_updates==before_status&&cursors==before_cursor);
@@ -217,7 +285,9 @@ int main(void){
  before_cursor=cursors;
 
  // Menu navigation uses the origin captured when it opened, not a menu row.
- deliver((BreadEvent){BREAD_EVENT_MENU,GAME,1005,0});assert(menus==1&&top==17);
+ firmware_focus(rows[row_count-2],(int)row_count-2);
+ deliver((BreadEvent){BREAD_EVENT_KEY,GAME,physical_row,0xF806}); /* IPC origin is logical ID 1006. */
+ deliver((BreadEvent){BREAD_EVENT_MENU,GAME,physical_row,0});assert(menus==1&&top==17&&menu_origin==1006);
  deliver((BreadEvent){BREAD_EVENT_KEY,17,10,0xF806});
  top=GAME;deliver((BreadEvent){BREAD_EVENT_ANSWERED,17,10,0});
  cmd("snapshot 1005 1005 4e6577 1006 5461696c");
@@ -232,5 +302,5 @@ int main(void){
  cmd("game 2 0");assert(registered_count==0);
  deliver((BreadEvent){BREAD_EVENT_MENU,GAME,FIELD,0});assert(menus==3);
  top=GAME;deliver((BreadEvent){BREAD_EVENT_CLOSED,17,0,0});
- puts("Native bridge: initial world cursor, transport choices, Enter, async output, draft, history, and both block shortcuts/menu entries passed");return 0;
+ puts("Native bridge: ordinary Up at normal/full capacity, Enter, async output, draft, history, and both block shortcuts/menu entries passed");return 0;
 }

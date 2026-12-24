@@ -16,7 +16,7 @@
 #define INPUT_BYTES 4096
 
 enum {ROOT=0, DETAILS=1, GAME=2, NAME=10, HOST=11, PORT=12, TLS=13, REMOVE=14, NOTICE=16, NAV_MENU=17};
-enum {STATUS=1,DISCONNECT=3,RECONNECT=4,PREVIOUS=6,NEXT=7,GAME_BACK=8,FIELD=9,FIRST_LINE=1000};
+enum {STATUS=1,DISCONNECT=3,RECONNECT=4,PREVIOUS=6,NEXT=7,GAME_BACK=8,FIELD=9,TAIL=12,FIRST_LINE=1000};
 enum {NAV_PREVIOUS=10,NAV_NEXT=11};
 static const BrtRow controls[]={
     {DISCONNECT,"Disconnect"},{RECONNECT,"Reconnect"},{PREVIOUS,"Previous command"},
@@ -27,7 +27,8 @@ enum {BASE=1+sizeof controls/sizeof *controls};
 enum {KEY_PREVIOUS_BLOCK=0xF806,KEY_NEXT_BLOCK=0xF830};
 struct line {uint32_t id;char text[ROW_BYTES+1];};
 static BreadApp *app;
-static struct line shown[ROW_LIMIT],wanted[ROW_LIMIT];
+static struct line shown[ROW_LIMIT-1],tail,wanted[ROW_LIMIT];
+static const struct line empty_tail={0,"No transcript yet"};
 static size_t shown_n,wanted_n;
 static uint32_t anchor,focus_requested,menu_origin;
 static int game_open,waiting,command_committed;
@@ -68,15 +69,24 @@ static int number(char *s,uint32_t *out){
 static int text_token(char **p,char **text){*text=unhex(token(p));return *text?0:-1;}
 static int id_token(char **p,uint32_t *id){return number(token(p),id);}
 
+/* The final transcript prompt is permanent; convert its native widget ID
+   to the visible line ID for focus tracking and the Go block navigator. */
+static uint32_t tail_id(void){return tail.id?tail.id:TAIL;}
+static size_t field_index(void){return BASE+shown_n+1;}
+
 static int paint(void){
     if(!game_open||!waiting)return 0;
     BrtState state;
     if(bread_app_state(app,&state)<0)return -1;
     if(!state.focused||state.current!=GAME||state.focus_transition||state.native_depth||bread_app_top(app)!=GAME)return 0;
+    size_t history_n=wanted_n?wanted_n-1:0;
+    const struct line *latest=wanted_n?&wanted[history_n]:&empty_tail;
+    int relabel_tail=strcmp(tail.text,latest->text)!=0;
+    int change_tail=tail.id!=latest->id||relabel_tail;
     uint32_t target=focus_requested;
     size_t target_index=0;
     if(target==FIELD){
-        target_index=BASE+wanted_n;
+        target_index=BASE+history_n+1;
     }else if(target>=FIRST_LINE){
         size_t k=0;while(k<wanted_n&&wanted[k].id!=target)k++;
         /* A passive snapshot can evict the destination while a dialog closes. */
@@ -84,14 +94,22 @@ static int paint(void){
         else target_index=BASE+k;
     }
     if(anchor==FIELD&&!target){
-        /* As in Bread Hermes, leave the SDK's focused EditPrompt alone.
-           Inserting/removing above it reindexes and can redraw the composer. */
+        /* Native Up lands on this real row before the SDK reports FOCUSED.
+           Relabel it in place: unlike insert/remove above Command, the SDK's
+           focus-gated label update cannot redraw the focused editor. Catch
+           up the older rows only when the reader leaves Command. */
+        if(relabel_tail&&bread_app_label(app,GAME,BASE+shown_n,latest->text)<0)return -1;
+        tail=*latest;
         return 0;
     }
-    if(anchor>=FIRST_LINE){
+    int reading_tail=anchor==tail_id();
+    if(reading_tail&&change_tail){
+        if(!target)return 0;
+        if(bread_app_cursor(app,GAME,0)<0)return -1;
+    }else if(!reading_tail&&anchor>=FIRST_LINE){
         const char *before=NULL,*after=NULL;
         for(size_t i=0;i<shown_n;i++)if(shown[i].id==anchor)before=shown[i].text;
-        for(size_t i=0;i<wanted_n;i++)if(wanted[i].id==anchor)after=wanted[i].text;
+        for(size_t i=0;i<history_n;i++)if(wanted[i].id==anchor)after=wanted[i].text;
         if(before&&(!after||strcmp(before,after))){
             /* Do not delete/relabel a row currently being read or panned. */
             if(!target)return 0;
@@ -99,11 +117,11 @@ static int paint(void){
         }
     }
     size_t i=0,j=0,index=BASE;
-    while(i<shown_n||j<wanted_n){
-        if(i<shown_n&&(j==wanted_n||shown[i].id<wanted[j].id)){
+    while(i<shown_n||j<history_n){
+        if(i<shown_n&&(j==history_n||shown[i].id<wanted[j].id)){
             if(bread_app_remove_row(app,GAME,index)<0)return -1;
             i++;
-        }else if(j<wanted_n&&(i==shown_n||wanted[j].id<shown[i].id)){
+        }else if(j<history_n&&(i==shown_n||wanted[j].id<shown[i].id)){
             if(bread_app_insert_row(app,GAME,index,wanted[j].id,wanted[j].text)<0)return -1;
             index++;j++;
         }else{
@@ -111,7 +129,9 @@ static int paint(void){
             index++;i++;j++;
         }
     }
-    memcpy(shown,wanted,wanted_n*sizeof(*wanted));shown_n=wanted_n;waiting=0;focus_requested=0;
+    if(relabel_tail&&bread_app_label(app,GAME,BASE+history_n,latest->text)<0)return -1;
+    tail=*latest;
+    memcpy(shown,wanted,history_n*sizeof(*wanted));shown_n=history_n;waiting=0;focus_requested=0;
 
     if(target){
         anchor=target;
@@ -146,9 +166,10 @@ static void bind_block_keys(void){
     (void)bread_app_keys(app,GAME,keys,n,0);
 }
 static int start_game(void){
-    shown_n=wanted_n=0;anchor=STATUS;focus_requested=menu_origin=0;waiting=command_committed=0;
+    shown_n=wanted_n=0;tail=empty_tail;anchor=STATUS;focus_requested=menu_origin=0;waiting=command_committed=0;
     if(bread_app_push(app,GAME,BREAD_SCREEN_MANUAL_BACK)<0||bread_app_add_status(app,GAME,STATUS,"Connecting",0)<0)return -1;
     for(size_t i=0;i<BASE-1;i++)if(bread_app_insert_row(app,GAME,i+1,controls[i].id,controls[i].label)<0)return -1;
+    if(bread_app_insert_row(app,GAME,BASE,TAIL,tail.text)<0)return -1;
     /* Keep Command last; there is no ordinary successor after validation. */
     if(bread_app_add_text(app,GAME,FIELD,"Command","",0)<0)return -1;
     bind_block_keys();
@@ -194,7 +215,7 @@ static int command(char *p){
     if(!strcmp(op,"clear"))return clear_field(text);
     if(!strcmp(op,"recall")){
         if(bread_app_set_text(app,GAME,FIELD,text)<0)return -1;
-        anchor=FIELD;return bread_app_cursor(app,GAME,BASE+shown_n);
+        anchor=FIELD;return bread_app_cursor(app,GAME,field_index());
     }
     return -1;
 }
@@ -210,6 +231,10 @@ static void navigate(unsigned action,uint32_t origin){
 }
 static void deliver(BreadEvent e){
     if(e.kind!=BREAD_EVENT_FOCUSED)command_committed=0;
+    if(e.screen==GAME&&e.row==TAIL){
+        if(e.kind==BREAD_EVENT_ACTIVATED)return; /* Transcript prompts are read-only. */
+        e.row=tail_id();
+    }
     switch(e.kind){
     case BREAD_EVENT_FOCUSED:
         if(e.screen==GAME)anchor=e.row;
@@ -258,7 +283,7 @@ static int finish_events(void){
         BrtState state;
         if(bread_app_state(app,&state)<0)return -1;
         if(state.focused&&state.current==GAME&&!state.focus_transition&&!state.native_depth){
-            if(bread_app_cursor(app,GAME,BASE+shown_n)<0)return -1;
+            if(bread_app_cursor(app,GAME,field_index())<0)return -1;
             anchor=FIELD;
         }
     }
