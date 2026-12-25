@@ -218,6 +218,9 @@ func (a *application) setStatus(s string) {
 	}
 }
 func (a *application) submit(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
 	if !a.ready || a.connection == nil {
 		a.setStatus("Not connected. Nothing sent.")
 		return

@@ -242,6 +242,44 @@ func TestLoginUsesCommandAndStaysInSessionWithoutReplay(t *testing.T) {
 	}
 }
 
+func TestBlankCommandCommitDoesNotSendOrLeaveHistory(t *testing.T) {
+	a, out := testApp(t)
+	l, w := tcpWorld(t)
+	a.worlds = []world{w}
+	a.event(uiEvent{"row", root, worldStart, ""})
+	a.event(uiEvent{"row", details, connectRow, ""})
+	peer, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	a.onWire(nextEvent(t, a.connection))
+	out.Reset()
+	for _, text := range []string{"", "  "} {
+		a.event(uiEvent{"commit", game, commandRow, text})
+		if a.pending {
+			a.onWire(nextEvent(t, a.connection))
+		}
+	}
+	if len(a.history.commands) != 0 || len(a.transcript.rows()) != 0 || out.Len() != 0 {
+		t.Fatal("blank Enter changed history, transcript or UI")
+	}
+	const command = "look "
+	a.event(uiEvent{"commit", game, commandRow, command})
+	if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, len(command)+2)
+	if _, err := io.ReadFull(peer, b); err != nil || string(b) != command+"\r\n" {
+		t.Fatalf("first wire command = %q, err = %v", b, err)
+	}
+	a.onWire(nextEvent(t, a.connection))
+	rows := a.transcript.rows()
+	if len(rows) != 1 || !rows[0].marker || rows[0].text != "Sent: "+command || len(a.history.commands) != 1 || a.history.commands[0] != command {
+		t.Fatal("nonblank command must retain its marker and exact history text")
+	}
+}
+
 func TestOversizedWorldFieldIsNotSaved(t *testing.T) {
 	a, out := testApp(t)
 	a.event(uiEvent{"row", root, addWorld, ""})
