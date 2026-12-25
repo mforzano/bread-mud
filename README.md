@@ -25,7 +25,15 @@ For a named TLS endpoint, enter the certificate's hostname rather than its IP ad
 - On the NLS eReader, **Space+H** (dots 1–2–5) opens the game context menu with **Previous command block** and **Next command block**. Use the menu if firmware owns either shortcut. The SDK does not intercept these shortcuts or open the game context menu while actively editing **Command**; leave the edit first. The app checks for a native binding before taking either chord.
 - The transcript holds the latest 64 rows, including unfinished prompts and `Sent:` markers. Markers represent commands whose local socket write succeeded; they are not server acknowledgments or inferred response boundaries. Worlds may mix unsolicited text with replies or echo commands themselves. Unsent commands do not create markers. Old markers leave with their rows.
 
-Only world names, endpoints, and TLS choices are stored in `bread-mud/worlds.json` under the app user's config directory. No transcript, credential, command history, login scripts, telemetry, or automatic command replay. The app connects directly to the selected world. V1 handles UTF-8 text, CRLF Telnet line endings, ECHO/SUPPRESS-GO-AHEAD and remote EOR negotiation, and common ANSI terminal formatting. It declines unsupported Telnet options such as MCCP, GMCP, and STARTTLS. It does not emulate a terminal screen.
+The app connects directly to the selected world. V1 handles UTF-8 text, CRLF Telnet line endings, ECHO/SUPPRESS-GO-AHEAD and remote EOR negotiation, and common ANSI terminal formatting. It declines unsupported Telnet options such as MCCP, GMCP, and STARTTLS. It does not emulate a terminal screen.
+
+## Saved worlds and upgrades
+
+On the Linux ARM reader, Bread MUD stores world names, endpoints, and TLS choices in `/opt/var/lib/bread-mud/worlds.json` on Leaven's Entware storage, not in the firmware's user configuration directory. No transcript, credentials, command history, login scripts, telemetry, or automatic command replay is saved. The app creates its own directory with mode `0700` and its files with mode `0600`; the package does not own the state directory.
+
+On the first launch after upgrading, if there is no saved world file in Entware, Bread MUD copies a valid legacy `bread-mud/worlds.json` from the app user's former Go config directory (`$XDG_CONFIG_HOME`, or `$HOME/.config` when unset). It never replaces an existing destination or changes the original file. A private `.legacy-worlds-migrated` marker records that the first launch handled migration, even when no legacy file existed. Keep this marker when restoring a backup or clearing the world list. An older release continues to use its own config file; any changes made there after rolling back are not imported automatically on re-upgrade.
+
+If Entware is missing, read-only, or the world file cannot be read, Bread MUD shows **Saved worlds are unavailable. World changes are disabled.** It does not fall back to the old directory. Restore writable Entware access or recover the saved file before reopening the app. Non-reader host development builds still use the Go user config directory and do not attempt this migration.
 
 ## Build and verify
 

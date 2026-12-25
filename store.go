@@ -87,6 +87,13 @@ func loadWorlds(path string) ([]world, error) {
 // Only the world schema reaches storage. Commands, transcripts, credentials,
 // and connection state have no disk representation.
 func saveWorlds(path string, ws []world) error {
+	return writeWorlds(path, ws, os.Rename)
+}
+
+func writeWorlds(path string, ws []world, install func(string, string) error) error {
+	if path == "" {
+		return errors.New("World storage is unavailable")
+	}
 	if e := validateWorlds(ws); e != nil {
 		return e
 	}
@@ -112,5 +119,5 @@ func saveWorlds(path string, ws []world) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(f.Name(), path)
+	return install(f.Name(), path)
 }

@@ -8,6 +8,12 @@ Bread MUD connects to text MUD and MOO worlds from a Leaven-enabled braille read
 - When Bread MUD is available in your Openbread feed, install **Bread MUD** from Package Manager and follow any reboot prompt. The [Openbread submission](https://git.librebraille.org/LibreBraille/openbread/pulls/76) lists the two targets: NLS eReader 3.1.0 and Braille Reader 2.6.0. Only NLS eReader 3.1.0 has been tested on a physical reader. The Braille Reader 2.6.0 package passed build and dependency checks.
 - Find the app under **Online Services → Bread MUD**.
 
+## Saved worlds after upgrading
+
+Bread MUD saves the world list on Entware storage at `/opt/var/lib/bread-mud/worlds.json` so it doesn't depend on the firmware's user configuration folder. The first launch copies the old list if the new location is empty, leaving the original alone. If a list is already saved in Entware, it takes priority. Rolling back to an older release uses the old list; edits made there won't be copied automatically when you upgrade again.
+
+If you see **Saved worlds are unavailable. World changes are disabled.**, the app has not switched to a different storage location. Check that Leaven's Entware storage is available and writable, and then reopen Bread MUD.
+
 ## Add or edit a world
 
 1. Choose **Add world**. After you save a world, it appears above **Add world**. The world list starts on the first saved world without connecting.

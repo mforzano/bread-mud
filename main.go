@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -55,6 +56,7 @@ type uiEvent struct {
 type application struct {
 	out                      io.Writer
 	path                     string
+	startupNotice            string
 	worlds                   []world
 	selected, screen, dialog int
 	editing                  world
@@ -539,6 +541,9 @@ func run(ctx context.Context, input io.Reader, a *application) error {
 	defer a.detach()
 	a.home()
 	a.cmd("cursor %d 0", root)
+	if a.startupNotice != "" {
+		a.message(a.startupNotice)
+	}
 	ticker := time.NewTicker(170 * time.Millisecond)
 	defer ticker.Stop()
 	for a.err == nil {
@@ -571,12 +576,10 @@ func run(ctx context.Context, input io.Reader, a *application) error {
 }
 
 func entry() error {
-	dir, e := os.UserConfigDir()
-	if e != nil {
-		return errors.New("No user config directory")
+	path, ws, loadErr := startupWorldStore(runtime.GOOS, runtime.GOARCH, "/opt", os.UserConfigDir)
+	if loadErr != nil {
+		fmt.Fprintln(os.Stderr, "Bread MUD:", loadErr)
 	}
-	path := filepath.Join(dir, "bread-mud", "worlds.json")
-	ws, loadErr := loadWorlds(path)
 	exe, e := os.Executable()
 	if e != nil {
 		return e
@@ -600,8 +603,7 @@ func entry() error {
 	}
 	a := newApp(out, path, ws)
 	if loadErr != nil {
-		a.message("World list could not be read. Existing data was not changed.")
-		a.path = ""
+		a.startupNotice = "Saved worlds are unavailable. World changes are disabled."
 	}
 	e = run(runCtx, in, a)
 	out.Close()
