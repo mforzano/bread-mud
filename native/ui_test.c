@@ -23,6 +23,8 @@ static char root_labels[4][ROW_BYTES+1],root_display[ROW_BYTES+1];
 static size_t root_count,root_cursor;
 static unsigned root_displays,root_cursor_writes;
 static int root_visible;
+static unsigned homes;
+static uint32_t details_back_row;
 
 /* The pinned SDK's setIndex is not a draw. rebuild_rows and set_cursor_now
    call displayCurrentItem only if the root is visible; the firmware also
@@ -34,8 +36,19 @@ static void root_draw(void){
 }
 
 #define NOOP(name,args) int name args {assert(!"unexpected SDK call");return -1;}
-NOOP(bread_app_home,(BreadApp *a))
+int bread_app_home(BreadApp *a){
+    assert(top==ROOT&&root_visible);
+    homes++;
+    root_visible=0; /* SDK requests activity 0 and waits for native pause. */
+    return 1;
+}
 int bread_app_rows(BreadApp *a,uint32_t s,const BrtRow *r,size_t n){
+    if(s==DETAILS){
+        assert(top==DETAILS&&n==5);
+        assert(!strcmp(r[n-1].label,"Back"));
+        details_back_row=r[n-1].id;
+        return 0;
+    }
     assert(s==ROOT&&n<=sizeof root_ids/sizeof *root_ids);
     for(size_t i=0;i<n;i++){
         root_ids[i]=r[i].id;
@@ -46,19 +59,21 @@ int bread_app_rows(BreadApp *a,uint32_t s,const BrtRow *r,size_t n){
     if(root_count&&root_visible)root_draw();
     return 0;
 }
-NOOP(bread_app_pop,(BreadApp *a,uint32_t s))
+int bread_app_pop(BreadApp *a,uint32_t s){assert(top==DETAILS&&s==DETAILS);top=ROOT;root_draw();return 0;}
 NOOP(bread_app_message,(BreadApp *a,uint32_t s,const char *t,unsigned m,int f))
 NOOP(bread_app_ask,(BreadApp *a,uint32_t s,const char *q,const char *y,const char *n,int f))
 int bread_app_ask_choice(BreadApp *a,uint32_t s,const BrtRow *r,size_t n,size_t i){
     if(s==TLS){
-        assert(n==3&&i<2&&r[0].id==1&&!strcmp(r[0].label,"Plain Telnet (not encrypted)"));
+        assert(n==4&&i<2&&r[0].id==1&&!strcmp(r[0].label,"Plain Telnet (not encrypted)"));
         assert(r[1].id==2&&!strcmp(r[1].label,"Direct TLS (verify certificate)"));
         assert(r[2].id==3&&!strcmp(r[2].label,"Cancel"));
+        assert(r[3].id==4&&!strcmp(r[3].label,"Back"));
         top=s;return 0;
     }
-    assert(s==17&&n==2&&i==0);
+    assert(s==17&&n==3&&i==0);
     assert(r[0].id==10&&!strcmp(r[0].label,"Previous command block"));
     assert(r[1].id==11&&!strcmp(r[1].label,"Next command block"));
+    assert(r[2].id==12&&!strcmp(r[2].label,"Back"));
     menus++;top=s;return 0;
 }
 int bread_app_key_command(BreadApp *a,uint32_t code,const char *context,char *out,size_t size){
@@ -79,7 +94,11 @@ NOOP(bread_app_value,(BreadApp *a,uint32_t s,const char *l,const char *v,const c
 NOOP(bread_app_value_text,(BreadApp *a,uint32_t s,char *b,size_t n))
 uint32_t bread_app_top(BreadApp *a){return top;}
 int bread_app_state(BreadApp *a,BrtState *s){*s=(BrtState){.focused=1,.current=top};return 0;}
-int bread_app_push(BreadApp *a,uint32_t s,unsigned f){assert(s==GAME&&f==BREAD_SCREEN_MANUAL_BACK&&!row_count);return 0;}
+int bread_app_push(BreadApp *a,uint32_t s,unsigned f){
+    assert(f==BREAD_SCREEN_MANUAL_BACK);
+    if(s==DETAILS){assert(top==ROOT&&root_visible);top=DETAILS;return 0;}
+    assert(s==GAME&&!row_count);return 0;
+}
 int bread_app_add_status(BreadApp *a,uint32_t s,uint32_t i,const char *t,unsigned f){assert(s==GAME&&i==STATUS&&!row_count);rows[row_count++]=i;return 0;}
 int bread_app_add_text(BreadApp *a,uint32_t s,uint32_t i,const char *l,const char *v,unsigned f){
     assert(s==GAME&&i==FIELD&&!strcmp(l,"Command")&&!*v&&!f);rows[row_count++]=i;return 0;
@@ -126,7 +145,7 @@ int bread_app_set_text(BreadApp *a,uint32_t s,uint32_t i,const char *t){
     assert(!active_draft||strcmp(active_draft,field_value));
     strcpy(field_text,t);field_value=field_text;if(!*t)clears++;return 0;
 }
-static void cmd(const char *s){char b[IPC_LIMIT];assert(snprintf(b,sizeof b,"%s",s)<(int)sizeof b);assert(command(b)==0);assert(paint()==0);}
+static void cmd(const char *s){char b[IPC_LIMIT];assert(snprintf(b,sizeof b,"%s",s)<(int)sizeof b);assert(command(b)>=0);assert(paint()==0);}
 static void firmware_focus(uint32_t row, int index){
     assert(index>=0&&rows[index]==row);physical_row=row;
     deliver((BreadEvent){BREAD_EVENT_FOCUSED,GAME,row,index});
@@ -228,8 +247,8 @@ static void test_initial_root_presentation(int saved,int resume_first){
         root_resume();
         assert(!strcmp(root_display,"Bread MUD")&&root_displays==1);
     }
-    cmd(saved?"rows 0 100 4669727374 101 5365636f6e64 1 41646420776f726c64 2 4d61696e206d656e75"
-             :"rows 0 1 41646420776f726c64 2 4d61696e206d656e75");
+    cmd(saved?"rows 0 100 4669727374 101 5365636f6e64 1 41646420776f726c64 2 436c6f7365"
+             :"rows 0 1 41646420776f726c64 2 436c6f7365");
     cmd("cursor 0 0");
     assert(root_ids[root_cursor]==(saved?100u:1u)&&top==ROOT);
     if(!resume_first){
@@ -242,12 +261,12 @@ static void test_initial_root_presentation(int saved,int resume_first){
     root_visible=0;root_resume(); /* Ordinary reopen, same initial row. */
     assert(!strcmp(root_display,saved?"First":"Add world"));
     root_down(); /* Explicit later navigation is a separate firmware draw. */
-    assert(!strcmp(root_display,saved?"Second":"Main menu"));
+    assert(!strcmp(root_display,saved?"Second":"Close"));
     unsigned draws=root_displays;
     for(int i=0;i<4;i++)assert(finish_events()==0);
     assert(root_cursor==1&&root_cursor_writes==1&&root_displays==draws);
     root_visible=0;root_resume();
-    assert(!strcmp(root_display,saved?"Second":"Main menu"));
+    assert(!strcmp(root_display,saved?"Second":"Close"));
     top=GAME;
 }
 static void test_transport_choices(void){
@@ -257,9 +276,43 @@ static void test_transport_choices(void){
         assert(top==TLS);
         top=from;deliver((BreadEvent){BREAD_EVENT_ANSWERED,TLS,3,2});
         cmd(from==ROOT?"tls 13 0":"tls 13 1");
+        top=from;deliver((BreadEvent){BREAD_EVENT_ANSWERED,TLS,4,3});
+        cmd(from==ROOT?"tls 13 0":"tls 13 1");
         top=from;deliver((BreadEvent){BREAD_EVENT_CLOSED,TLS,0,0});
     }
     top=GAME;
+}
+static void read_cmd(const char *want){
+    char frame[IPC_LIMIT];
+    assert(fgets(frame,sizeof frame,stdin));
+    frame[strcspn(frame,"\r\n")]=0;
+    size_t n=strlen(want);
+    assert(n&&(want[n-1]==' '?!strncmp(frame,want,n):!strcmp(frame,want)));
+    cmd(frame);
+}
+static void navigation_roundtrip(void){
+    top=ROOT;
+    read_cmd("rows 0 ");read_cmd("cursor 0 0");
+    root_resume();
+    assert(root_count==3&&!strcmp(root_display,"Saved")&&!strcmp(root_labels[2],"Close"));
+    for(int native_back=0;native_back<=1;native_back++){
+        deliver((BreadEvent){BREAD_EVENT_ACTIVATED,ROOT,root_ids[root_cursor],0});
+        read_cmd("push 1 0");read_cmd("rows 1 ");
+        assert(top==DETAILS&&details_back_row!=0);
+        deliver((BreadEvent){native_back?BREAD_EVENT_BACK:BREAD_EVENT_ACTIVATED,DETAILS,details_back_row,0});
+        read_cmd("pop 1 0");
+        assert(top==ROOT&&root_visible&&!homes&&!strcmp(root_display,"Saved"));
+    }
+    root_down();root_down();
+    for(int native_exit=0;native_exit<=1;native_exit++){
+        assert(!strcmp(root_display,"Close"));
+        deliver((BreadEvent){native_exit?BREAD_EVENT_BACK:BREAD_EVENT_ACTIVATED,ROOT,root_ids[root_cursor],0});
+        read_cmd("home 0");
+        assert(!root_visible&&homes==(unsigned)native_exit+1&&top==ROOT);
+        root_resume();
+    }
+    assert(root_cursor==2&&root_cursor_writes==1&&!strcmp(root_display,"Close"));
+    fputs("navigation-fixture-passed\n",stderr);
 }
 static int firmware_chord(uint32_t code){
     /* The pinned SDK list hook captures only registered press codes, emits
@@ -312,6 +365,7 @@ static void history_key_roundtrip(void){
 }
 int main(int argc,char **argv){
  if(argc==2&&!strcmp(argv[1],"--history-keys")){history_key_roundtrip();return 0;}
+ if(argc==2&&!strcmp(argv[1],"--navigation")){navigation_roundtrip();return 0;}
  for(int saved=0;saved<=1;saved++)
      for(int resume_first=0;resume_first<=1;resume_first++)
          test_initial_root_presentation(saved,resume_first);
@@ -326,6 +380,7 @@ int main(int argc,char **argv){
  test_enter_and_async_output(0);
  row_count=inserts=removes=labels=cursors=clears=status_updates=composer_reindexes=0;physical_row=STATUS;
  cmd("game 2 0");assert(rows[row_count-1]==FIELD&&!cursors);
+ assert(rows[BASE-1]==GAME_BACK&&!strcmp(row_text[BASE-1],"Back"));
  assert(registered_count==4&&registered[0]==0xF806&&registered[1]==0xF830&&registered[2]==0xF805&&registered[3]==0xF828);
  char old_prompt[]="value 15 54657374 -", old_target[]="snapshot 1";
  assert(command(old_prompt)<0&&command(old_target)<0);
@@ -402,5 +457,10 @@ int main(int argc,char **argv){
  cmd("game 2 0");assert(registered_count==0);
  deliver((BreadEvent){BREAD_EVENT_MENU,GAME,FIELD,0});assert(menus==3);
  top=GAME;deliver((BreadEvent){BREAD_EVENT_CLOSED,17,0,0});
- puts("Native bridge: ordinary Up at normal/full capacity, Enter, async output, draft, history, and both block shortcuts/menu entries passed");return 0;
+ deliver((BreadEvent){BREAD_EVENT_MENU,GAME,FIELD,0});assert(menus==4&&menu_origin==FIELD);
+ before_cursor=cursors;
+ /* AskChoice has already returned to Game before reporting the answer. */
+ top=GAME;deliver((BreadEvent){BREAD_EVENT_ANSWERED,17,12,2});
+ assert(top==GAME&&game_open&&!menu_origin&&physical_row==FIELD&&cursors==before_cursor);
+ puts("Native bridge: ordinary Up at normal/full capacity, Enter, async output, draft, history, and block shortcuts/menu (including Back) passed");return 0;
 }

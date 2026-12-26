@@ -30,7 +30,7 @@ const (
 	removeDialog = 14
 	notice       = 16
 	addWorld     = 1
-	mainMenu     = 2
+	closeRow     = 2
 	worldStart   = 100
 	connectRow   = 1
 	editWorld    = 2
@@ -46,6 +46,7 @@ const (
 	tlsNo         = 1
 	tlsYes        = 2
 	tlsCancel     = 3
+	tlsBack       = 4
 )
 
 type uiEvent struct {
@@ -96,7 +97,7 @@ func (a *application) home() {
 		appendRow(&b, worldStart+i, w.Name)
 	}
 	appendRow(&b, addWorld, "Add world")
-	appendRow(&b, mainMenu, "Main menu")
+	appendRow(&b, closeRow, "Close")
 	a.cmd("%s", b.String())
 }
 func (a *application) detailsRows() {
@@ -111,7 +112,7 @@ func (a *application) detailsRows() {
 	appendRow(&b, 90, fmt.Sprintf("%s, %s, port %d", scheme, w.Host, w.Port))
 	appendRow(&b, editWorld, "Edit world")
 	appendRow(&b, removeWorld, "Remove world")
-	appendRow(&b, detailsBack, "Back to worlds")
+	appendRow(&b, detailsBack, "Back")
 	a.cmd("%s", b.String())
 }
 func (a *application) message(text string) {
@@ -369,7 +370,7 @@ func (a *application) event(e uiEvent) {
 			a.message("Could not open the world form. Select Add world or Edit world to try again.")
 			return
 		}
-		if e.kind == "closed" || e.screen == tlsDialog && e.kind == "row" && e.row == tlsCancel {
+		if e.kind == "closed" || e.screen == tlsDialog && e.kind == "row" && (e.row == tlsCancel || e.row == tlsBack) {
 			a.dialog = 0
 			if e.screen >= nameDialog && e.screen <= tlsDialog {
 				a.editIndex, a.editing = -1, world{}
@@ -440,7 +441,7 @@ func (a *application) event(e uiEvent) {
 			} else {
 				a.edit(-1)
 			}
-		case e.row == mainMenu:
+		case e.row == closeRow:
 			a.back()
 		case e.row >= worldStart && e.row-worldStart < len(a.worlds):
 			a.selected = e.row - worldStart

@@ -18,8 +18,8 @@ If you see **Saved worlds are unavailable. World changes are disabled.**, the ap
 
 1. Choose **Add world**. After you save a world, it appears above **Add world**. The world list starts on the first saved world without connecting.
 2. Enter a **Name** that you’ll recognize, the **Host** (hostname or IP address, without a URL scheme), and the **Port** provided by the game. New ports start blank. Editing an existing world shows its saved port.
-3. Choose **Plain Telnet (not encrypted)** or **Direct TLS (verify certificate)**, according to the game’s instructions. For TLS, use the server hostname that matches its certificate. **Cancel** or the reader’s Back command on this screen returns to the world list without saving.
-4. Select your saved world, then choose **Connect to [world]**. The same world menu has **Edit world**, **Remove world**, and **Back to worlds**. Removing a world asks for confirmation.
+3. Choose **Plain Telnet (not encrypted)** or **Direct TLS (verify certificate)**, according to the game’s instructions. For TLS, use the server hostname that matches its certificate. **Back**, **Cancel**, or the reader’s Exit command on this screen returns to the world list without saving.
+4. Select your saved world, then choose **Connect to [world]**. The same world menu has **Edit world**, **Remove world**, and **Back**. Removing a world asks for confirmation.
 
 ## Send commands and read replies
 
@@ -37,12 +37,13 @@ Hold Space with the listed dots together. Leave text editing before using these 
 - **Space with dots 4 and 6:** With **Command** selected, move forward through command history. Use the **Next command** button for the same action. Recalling text never sends it.
 - **Space with dots 2 and 3:** Move backward to a `Sent:` command block. From **Command**, start at the latest sent command.
 - **Space with dots 5 and 6:** Move forward to the next `Sent:` command block. Past the last block, return to **Command** without replacing your draft.
-- **Space + H (dots 1, 2, and 5):** On NLS, open the game context menu. It contains **Previous command block** and **Next command block**. Use those if your firmware handles either block chord itself. For history, use the buttons if its chords aren’t available.
+- **Space + H (dots 1, 2, and 5):** On NLS, open the game context menu. It contains **Previous command block** and **Next command block**. Use those if your firmware handles either block chord itself. **Back** dismisses the menu without moving to another block. For history, use the buttons if its chords aren’t available.
 
-## Disconnect, reconnect, or return to the list
+## Disconnect, reconnect, go back, or close
 
 - **Disconnect** closes the connection and leaves you on the game screen.
 - **Reconnect** attempts a new connection to the same world. It doesn’t replay commands, including a send the app couldn’t confirm.
-- **Back to world** closes the connection and returns to that world’s menu. **Back to worlds** returns to your saved worlds. A new game screen starts with empty history and transcript. History keeps the latest 32 commands and the transcript keeps the latest 64 rows while you’re on that screen.
+- In the game, **Back** closes the connection and returns to that world’s menu. In the world’s menu, **Back** returns to your saved worlds. A new game screen starts with empty history and transcript. History keeps the latest 32 commands and the transcript keeps the latest 64 rows while you’re on that screen.
+- In the saved worlds list, **Close** returns to the eReader menu. The reader’s Exit command (Space + E) follows the same navigation when you are not editing text.
 
 For help, [open a GitHub issue](https://github.com/mforzano/bread-mud/issues). Include the reader model, firmware version, and the action or braille chord that didn’t work. Use a harmless example command rather than including login text.

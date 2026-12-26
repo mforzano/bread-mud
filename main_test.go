@@ -34,7 +34,7 @@ func TestFreshRootOrdersWorldsAndSetsNativeCursorWithoutActivating(t *testing.T)
 			if err := run(context.Background(), strings.NewReader(""), a); err != nil {
 				t.Fatal(err)
 			}
-			want := "rows 0" + tt.prefix + " 1 " + hx("Add world") + " 2 " + hx("Main menu") + "\ncursor 0 0\n"
+			want := "rows 0" + tt.prefix + " 1 " + hx("Add world") + " 2 " + hx("Close") + "\ncursor 0 0\n"
 			if out.String() != want || a.screen != root || a.selected != -1 {
 				t.Fatalf("wanted initial rows and cursor without activation, got %q", out.String())
 			}
@@ -74,10 +74,17 @@ func TestPortOpensBlankForAddAndPreservesSavedEditValue(t *testing.T) {
 	}
 }
 
-func TestCancelTransportReturnsToWorldListWithoutSaving(t *testing.T) {
+func TestLeaveTransportReturnsToWorldListWithoutSaving(t *testing.T) {
 	for _, mode := range []string{"add", "edit"} {
-		for _, cancel := range []uiEvent{{"row", tlsDialog, 3, ""}, {"closed", tlsDialog, 0, ""}} {
-			t.Run(mode+"/"+cancel.kind, func(t *testing.T) {
+		for _, action := range []struct {
+			name  string
+			event uiEvent
+		}{
+			{"cancel", uiEvent{"row", tlsDialog, 3, ""}},
+			{"back", uiEvent{"row", tlsDialog, 4, ""}},
+			{"native-exit", uiEvent{"closed", tlsDialog, 0, ""}},
+		} {
+			t.Run(mode+"/"+action.name, func(t *testing.T) {
 				a, out := testApp(t)
 				saved := world{"Saved", "localhost", 7631, true}
 				a.worlds = []world{saved}
@@ -97,7 +104,7 @@ func TestCancelTransportReturnsToWorldListWithoutSaving(t *testing.T) {
 					t.Fatal("transport prompt not reached")
 				}
 				out.Reset()
-				a.event(cancel)
+				a.event(action.event)
 				want := ""
 				if mode == "edit" {
 					want = "pop 1 0\n"

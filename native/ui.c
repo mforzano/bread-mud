@@ -17,10 +17,10 @@
 
 enum {ROOT=0, DETAILS=1, GAME=2, NAME=10, HOST=11, PORT=12, TLS=13, REMOVE=14, NOTICE=16, NAV_MENU=17};
 enum {STATUS=1,DISCONNECT=3,RECONNECT=4,PREVIOUS=6,NEXT=7,GAME_BACK=8,FIELD=9,TAIL=12,FIRST_LINE=1000};
-enum {NAV_PREVIOUS=10,NAV_NEXT=11};
+enum {NAV_PREVIOUS=10,NAV_NEXT=11,NAV_BACK=12};
 static const BrtRow controls[]={
     {DISCONNECT,"Disconnect"},{RECONNECT,"Reconnect"},{PREVIOUS,"Previous command"},
-    {NEXT,"Next command"},{GAME_BACK,"Back to world"}
+    {NEXT,"Next command"},{GAME_BACK,"Back"}
 };
 enum {BASE=1+sizeof controls/sizeof *controls};
 /* Bread SDK native_runtime.h: Space chord = 0xF800 | dots (dot n is bit n-1). */
@@ -190,6 +190,7 @@ static int command(char *p){
     char *op=token(&p),*text=NULL,*initial=NULL;uint32_t id,option;
     if(!op||id_token(&p,&id)<0)return -1;
     if(!strcmp(op,"snapshot"))return snapshot(p,id);
+    /* Leave the activity resumable; the SDK handles the native pause. */
     if(!strcmp(op,"home")&&id==ROOT)return bread_app_home(app);
     if(!strcmp(op,"cursor")&&id==ROOT&&id_token(&p,&option)==0&&!option&&!*p)return bread_app_cursor(app,ROOT,0);
     if(!strcmp(op,"push")&&id==DETAILS)return bread_app_push(app,id,BREAD_SCREEN_MANUAL_BACK);
@@ -203,7 +204,7 @@ static int command(char *p){
         return bread_app_rows(app,id,rows,n);
     }
     if(!strcmp(op,"tls")&&id==TLS){
-        const BrtRow rows[]={{1,"Plain Telnet (not encrypted)"},{2,"Direct TLS (verify certificate)"},{3,"Cancel"}};
+        const BrtRow rows[]={{1,"Plain Telnet (not encrypted)"},{2,"Direct TLS (verify certificate)"},{3,"Cancel"},{4,"Back"}};
         if(id_token(&p,&option)<0||option>1)return -1;
         if(bread_app_ask_choice(app,id,rows,sizeof rows/sizeof *rows,option)<0)event("error",id,0);
         return 0;
@@ -226,7 +227,7 @@ static int command(char *p){
     return -1;
 }
 static void navigation_menu(uint32_t origin){
-    static const BrtRow choices[]={{NAV_PREVIOUS,"Previous command block"},{NAV_NEXT,"Next command block"}};
+    static const BrtRow choices[]={{NAV_PREVIOUS,"Previous command block"},{NAV_NEXT,"Next command block"},{NAV_BACK,"Back"}};
     if(bread_app_top(app)!=GAME)return;
     menu_origin=origin;
     if(bread_app_ask_choice(app,NAV_MENU,choices,sizeof choices/sizeof *choices,0)<0)menu_origin=0;
@@ -267,7 +268,11 @@ static void deliver(BreadEvent e){
     case BREAD_EVENT_BACK:event("back",e.screen,0);break;
     case BREAD_EVENT_CLOSED:if(e.screen==NAV_MENU)menu_origin=0;else event("closed",e.screen,0);break;
     case BREAD_EVENT_ANSWERED:
-        if(e.screen==NAV_MENU){if(game_open)navigate(e.row,menu_origin);menu_origin=0;break;}
+        if(e.screen==NAV_MENU){
+            /* AskChoice has already closed to Game; Back only dismisses it. */
+            if(game_open&&e.row!=NAV_BACK)navigate(e.row,menu_origin);
+            menu_origin=0;break;
+        }
         if(e.screen==TLS&&e.row){event("row",TLS,e.row);break;}
         if(e.screen==REMOVE&&e.value==1){send_value("value",REMOVE,0,"");break;}
         if(e.value==1&&(e.screen==NAME||e.screen==HOST||e.screen==PORT)){
